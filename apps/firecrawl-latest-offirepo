@@ -42,10 +42,16 @@ waitOrStop 0 "Cannot cd to $APP_DIR"
 echo "Downloading the Firecrawl Compose file" | log
 curlDownload "https://raw.githubusercontent.com/firecrawl/firecrawl/main/docker-compose.yaml" "${APP_DIR}/docker-compose.yaml"
 
+# None of these services declare a restart policy (only the one-shot
+# foundationdb-init does, with restart: "no") - a reboot or dockerd restart
+# leaves every container dead until someone runs `docker compose up -d`
+# again by hand. Add one while we're already editing this file.
 sed -i \
-    -e 's|^\(  \)build: apps/api$|\1image: ghcr.io/firecrawl/firecrawl:latest|' \
-    -e 's|^\(    \)build: apps/playwright-service-ts$|\1image: ghcr.io/firecrawl/playwright-service:latest|' \
-    -e 's|^\(    \)build: apps/nuq-postgres$|\1image: ghcr.io/firecrawl/nuq-postgres:latest|' \
+    -e 's|^\(  \)build: apps/api$|\1image: ghcr.io/firecrawl/firecrawl:latest\n\1restart: unless-stopped|' \
+    -e 's|^\(    \)build: apps/playwright-service-ts$|\1image: ghcr.io/firecrawl/playwright-service:latest\n\1restart: unless-stopped|' \
+    -e 's|^\(    \)build: apps/nuq-postgres$|\1image: ghcr.io/firecrawl/nuq-postgres:latest\n\1restart: unless-stopped|' \
+    -e '/^    image: redis:alpine$/a\    restart: unless-stopped' \
+    -e '/^    image: rabbitmq:3-management$/a\    restart: unless-stopped' \
     "${APP_DIR}/docker-compose.yaml"
 waitOrStop 0 "Failed to switch the Compose file to pre-built images"
 
