@@ -36,12 +36,17 @@ function log() {
 
     [ -d "$CWM_LOGDIR" ] || mkdir -p "$CWM_LOGDIR"
 
+    # Lines are mirrored to the serial console on a best-effort basis. The
+    # mirror must keep reading until EOF even when /dev/ttyS0 is missing or
+    # errors on write (EIO): if it exits early, tee dies from SIGPIPE and takes
+    # the command feeding "| log" down with it (exit 141). The trailing
+    # "cat >/dev/null" drains whatever the console did not take.
     while IFS= read -r line; do
         printf '[%s] %s: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$logScriptName" "$line"
     done | \
             tee -a "$CWM_LOGDIR/$(date '+%Y-%m-%d').log" \
                  ${1:+"$CWM_ERRORFILE"} \
-            > >(exec 2>/dev/null; cat >/dev/ttyS0 2>/dev/null || true)
+            > >(exec 2>/dev/null; cat >/dev/ttyS0; cat >/dev/null)
 }
 
 function checkRootUser() {

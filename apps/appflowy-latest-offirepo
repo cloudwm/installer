@@ -66,6 +66,8 @@ install_docker() {
     "$updateStatus" "$HTML_PATH" -ap "Docker installation completed successfully."
 }
 
+MINIO_IMAGE="pgsty/minio:RELEASE.2026-08-04T00-00-00Z"
+
 run_appflowy() {
   local TARGET_DIR="${1:-/opt/appflowy}"
 
@@ -119,12 +121,24 @@ run_appflowy() {
   sed -i 's/restart: always/restart: unless-stopped/g' docker-compose.yml
   sed -i 's|"curl", "-f", "http://localhost:9000/minio/health/live"|"mc", "ready", "local"|g' docker-compose.yml
 
+  # minio/minio was removed from Docker Hub (Sep 2026), which makes the whole
+  # "compose up" fail on the pull. Use the maintained pgsty fork (drop-in).
+  sed -i -E "s|^([[:space:]]*image:[[:space:]]*)minio/minio(:[^[:space:]]*)?[[:space:]]*$|\1${MINIO_IMAGE}|" docker-compose.yml
+  if ! grep -q "image: ${MINIO_IMAGE}" docker-compose.yml; then
+    echo "Failed to replace the minio image in docker-compose.yml" | log 1
+    return 1
+  fi
+
   echo "Stopping existing containers..." | log
   docker compose down
   docker rm -f $(docker ps -aq) 2>/dev/null || true
 
   echo "Starting all AppFlowy services..." | log
-  COMPOSE_PROFILES=infra,app docker compose up -d || return 1
+  local compose_out
+  if ! compose_out=$(COMPOSE_PROFILES=infra,app docker compose up -d 2>&1); then
+    echo "Failed to start AppFlowy services: $(echo "$compose_out" | grep -i 'error' | head -n 3 | tr '\n' ' ')" | log 1
+    return 1
+  fi
 
   # Wait for Postgres
   echo "Waiting for Postgres..." | log
@@ -335,6 +349,7 @@ main() {
     setup_swap
     install_docker
     run_appflowy
+    waitOrStop 0 "Failed to start AppFlowy"
     switch_nginx_to_proxy
     configure_motd
 }
