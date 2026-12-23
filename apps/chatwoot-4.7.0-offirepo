@@ -9,6 +9,38 @@ fi
 appDir="/opt/chatwoot"
 imageVersion="v4.7.0"
 
+# Docker is installed here rather than through services/docker.io-latest-offirepo:
+# that script also installs the distro "docker-compose" package, which on Ubuntu 26
+# resolves to docker-compose-v2 and collides with docker-compose-plugin in dpkg.
+# Only Docker's own packages are installed, which works on Ubuntu 24 and 26 alike.
+echo "Installing Docker and Docker Compose" | log
+installPackage curl gnupg | log
+waitOrStop 0 "Failed to install Docker prerequisites"
+
+mkdir -p /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
+test -s /etc/apt/keyrings/docker.gpg
+waitOrStop 0 "Docker repository key not downloaded"
+chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" | tee /etc/apt/sources.list.d/docker.list > /dev/null
+apt update
+
+installPackage docker-ce docker-ce-cli containerd.io docker-compose-plugin | log
+waitOrStop 0 "Docker didn't install successfully"
+
+echo "Enabling and starting Docker" | log
+systemctl enable docker
+systemctl start docker
+# The daemon may not accept connections right after it starts on a fresh box.
+for i in $(seq 1 12); do
+    docker info > /dev/null 2>&1 && break
+    sleep 5
+done
+docker compose version | log
+waitOrStop 0 "Docker Compose is not available"
+docker info > /dev/null 2>&1
+waitOrStop 0 "Docker daemon is not ready"
+
 echo "Downloading docker-compose and .env files" | log
 curlDownload https://raw.githubusercontent.com/chatwoot/chatwoot/develop/.env.example .env
 curlDownload https://raw.githubusercontent.com/chatwoot/chatwoot/develop/docker-compose.production.yaml docker-compose.yaml
