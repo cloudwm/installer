@@ -29,8 +29,38 @@ if [[ "$ubuntu_version" == "24.04" ]]; then
     sed -i 's/python-apt/python3-apt/g' /root/.ansible/roles/severalnines.clustercontrol/vars/*.yml
 fi
 
+role_dir=/root/.ansible/roles/severalnines.clustercontrol
+cc_extra_vars=()
+
+# Severalnines publishes the s9s-tools repo per Ubuntu release and lags behind new ones.
+# Fall back to the 24.04 (noble) repo when there is none for this release.
+s9s_tools_release=$(lsb_release -cs)
+if ! curl -fsL --retry 3 -o /dev/null "https://repo.severalnines.com/s9s-tools/${s9s_tools_release}/Release"; then
+    echo "No s9s-tools repo for ${s9s_tools_release}, using noble" | log
+    s9s_tools_release=noble
+    cc_extra_vars=(-e "{\"clustercontrol_cli_repository\": \"deb https://repo.severalnines.com/s9s-tools/${s9s_tools_release}/ ./\", \"clustercontrol_cli_key\": \"http://repo.severalnines.com/s9s-tools/${s9s_tools_release}/Release.key\"}")
+fi
+
+# apt-key is gone from apt 3 (Ubuntu 26.04+), so the role's apt_key tasks fail.
+# Install the Severalnines repo keys directly and drop those tasks from the role.
+if ! command -v apt-key >/dev/null 2>&1; then
+    echo "apt-key not available, installing Severalnines repo keys manually" | log
+    curl -fsSL --retry 3 http://repo.severalnines.com/severalnines-repos.asc -o /etc/apt/trusted.gpg.d/severalnines-repos.asc
+    waitOrStop 0 "Failed to download Severalnines repo key"
+    curl -fsSL --retry 3 "https://repo.severalnines.com/s9s-tools/${s9s_tools_release}/Release.key" -o /etc/apt/trusted.gpg.d/s9s-tools.asc
+    waitOrStop 0 "Failed to download s9s-tools repo key"
+    chmod 644 /etc/apt/trusted.gpg.d/severalnines-repos.asc /etc/apt/trusted.gpg.d/s9s-tools.asc
+
+    # Tasks in the role are separated by blank lines; remove the ones using apt_key
+    awk 'BEGIN { RS = ""; ORS = "\n\n" } !/apt_key:/' "${role_dir}/tasks/setup-Debian.yml" > /tmp/cc-setup-Debian.yml
+    waitOrStop 0 "Failed to patch ansible role"
+    mv /tmp/cc-setup-Debian.yml "${role_dir}/tasks/setup-Debian.yml"
+    [ "$(grep -c 'apt_key:' "${role_dir}/tasks/setup-Debian.yml")" -eq 0 ]
+    waitOrStop 0 "Failed to remove apt_key tasks from ansible role"
+fi
+
 echo "Running playbook" | log
-ansible-playbook cc.playbook | log
+ansible-playbook cc.playbook "${cc_extra_vars[@]}" | log
 waitOrStop 0 "Failed to run ansible playbook"
 
 export CWM_DISPLAYED_ADDRESS="${CWM_DOMAIN}"
