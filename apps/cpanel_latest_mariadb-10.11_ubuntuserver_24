@@ -39,7 +39,13 @@ validate_environment() {
 
     [[ -f /etc/os-release ]] || echo "Cannot detect OS" | log
     . /etc/os-release
-    [[ "$ID" == "ubuntu" && "$VERSION_ID" == "24.04" ]] || echo "Requires Ubuntu 24.04" | log
+    # cPanel's stable tiers (v138) install on Ubuntu 22.04/24.04 only. Ubuntu 26.04
+    # needs cPanel 139+ and MariaDB 11.8 or newer, so this MariaDB 10.11 build cannot
+    # work there: stop before anything is changed on the server.
+    if [[ "$ID" != "ubuntu" || "$VERSION_ID" != "24.04" ]]; then
+        echo "This installer requires Ubuntu 24.04 (found ${PRETTY_NAME:-unknown OS}). Exiting." | log 1
+        exit 1
+    fi
 
     [[ "$MARIADB_VERSION" =~ ^(10\.11|11\.4)$ ]] || echo "MariaDB must be 10.11 or 11.4" | log
 }
@@ -79,8 +85,15 @@ keyserver hkp://keyserver.ubuntu.com:80
 keyserver-options auto-key-retrieve
 EOF
 
-    # Create wrapper that forces port 80 for any keyserver call
-    mv /usr/bin/gpg /usr/bin/gpg.real
+    # Create wrapper that forces port 80 for any keyserver call.
+    # The real binary is moved aside with dpkg-divert and not with a plain mv:
+    # a gnupg package upgrade (the "apt-get upgrade" below, or one made by the
+    # cPanel installer) then lands on gpg.real and does not overwrite the wrapper.
+    # Without the wrapper the cPanel installer calls the keyserver on port 11371,
+    # times out and aborts.
+    if ! dpkg-divert --list /usr/bin/gpg | grep -q '/usr/bin/gpg.real'; then
+        dpkg-divert --local --rename --divert /usr/bin/gpg.real --add /usr/bin/gpg
+    fi
     cat > /usr/bin/gpg << 'GPGWRAPPER'
 #!/bin/bash
 args=()
@@ -125,6 +138,13 @@ GPGWRAPPER
     apt-get -y install perl curl wget
 }
 
+remove_gpg_wrapper() {
+    if dpkg-divert --list /usr/bin/gpg | grep -q '/usr/bin/gpg.real'; then
+        rm -f /usr/bin/gpg
+        dpkg-divert --rename --remove /usr/bin/gpg
+    fi
+}
+
 install_cpanel() {
     echo "Installing cPanel with MariaDB ${MARIADB_VERSION}..." | log
 
@@ -134,8 +154,17 @@ install_cpanel() {
     cd /home
     curl -so latest -L https://securedownloads.cpanel.net/latest
     sh latest --force
+    local exit_code=$?
 
-    [[ -f /usr/bin/gpg.real ]] && mv /usr/bin/gpg.real /usr/bin/gpg
+    remove_gpg_wrapper
+
+    # The cPanel installer can abort early (keyserver, unsupported OS, license...).
+    # Stop here instead of reporting a finished install on a server without cPanel.
+    if [[ $exit_code -ne 0 || ! -x /usr/local/cpanel/cpanel ]]; then
+        echo "cPanel installation failed (exit code ${exit_code}). Last lines of /var/log/cpanel-install.log:" | log 1
+        tail -n 15 /var/log/cpanel-install.log 2>/dev/null | log 1
+        exit 1
+    fi
 }
 
 configure_mariadb() {
