@@ -144,34 +144,42 @@ GPGWRAPPER
 # every package to a random mirror. When one mirror in the rotation is down, the
 # packages sent there fail, the retries inside the same apt run go to the same
 # mirror, and the cPanel installer aborts ("SQL Databases and dependent apps" failed).
-# Download the packages into the apt cache beforehand: every attempt is a new apt
-# run that is sent to other mirrors, and what was already downloaded is kept. The
-# cPanel installer then finds the packages in the cache and does not download them.
+# So the packages are downloaded here first, in a loop: every attempt is a new apt
+# run that is sent to other mirrors, and what was already downloaded is kept.
+# They are then offered to apt as a local repository. The apt cache cannot be used
+# for this: the cPanel installer runs "apt-get clean" in the middle of the install.
+# With the local repository apt takes the same package versions from disk and the
+# mirrors are not needed for them.
 # This is best effort: if it does not succeed, the install goes on as before.
+MARIADB_PREDOWNLOAD_DIR="/var/cache/mariadb-predownload"
+MARIADB_PREDOWNLOAD_LIST="/etc/apt/sources.list.d/0-mariadb-predownload.list"
+
 predownload_mariadb() {
-    local list="/etc/apt/sources.list.d/mariadb-predownload.list"
-    local key="/etc/apt/keyrings/mariadb-predownload.pgp"
+    local dir="$MARIADB_PREDOWNLOAD_DIR"
+    local remote_list="/etc/apt/sources.list.d/mariadb-predownload-remote.list"
+    local key="/etc/apt/keyrings/mariadb-predownload.asc"
     local apt_opts=(-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
-    local attempt done_ok="false"
+    local attempt deb done_ok="false"
 
     echo "Pre-downloading MariaDB ${MARIADB_VERSION} packages..." | log
 
-    mkdir -p /etc/apt/keyrings
-    if ! curl -fsSL --retry 3 --max-time 30 -o "$key" https://mariadb.org/mariadb_release_signing_key.pgp; then
+    mkdir -p /etc/apt/keyrings "$dir/partial"
+    if ! curl -fsSL --retry 3 --max-time 30 -o "$key" https://mariadb.org/mariadb_release_signing_key.asc; then
         echo "MariaDB pre-download skipped: could not fetch the MariaDB signing key" | log
-        rm -f "$key"
+        rm -rf "$key" "$dir"
         return 0
     fi
-    echo "deb [arch=amd64,arm64 signed-by=${key}] https://archive.mariadb.org/mariadb-${MARIADB_VERSION}/repo/ubuntu ${VERSION_CODENAME} main" > "$list"
+    echo "deb [arch=amd64,arm64 signed-by=${key}] https://archive.mariadb.org/mariadb-${MARIADB_VERSION}/repo/ubuntu ${VERSION_CODENAME} main" > "$remote_list"
 
     for attempt in 1 2 3 4 5 6 7 8; do
         wait_for_apt
         # Refresh only the temporary repo, and fail if its index could not be fetched:
         # otherwise apt would silently download Ubuntu's own MariaDB packages instead.
+        # The package list is the one the cPanel installer asks apt for.
         if apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any \
-                -o Dir::Etc::sourcelist="$list" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 update \
-            && apt-get "${apt_opts[@]}" -y --download-only install mariadb-server mariadb-client \
-            && ls /var/cache/apt/archives/mariadb-server_*maria~*.deb &>/dev/null; then
+                -o Dir::Etc::sourcelist="$remote_list" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 update \
+            && apt-get "${apt_opts[@]}" -o Dir::Cache::archives="$dir" -y --download-only install mariadb-server mariadb-client mariadb-common \
+            && ls "$dir"/mariadb-server_*maria~*.deb &>/dev/null; then
             done_ok="true"
             break
         fi
@@ -179,13 +187,33 @@ predownload_mariadb() {
     done
 
     # The cPanel installer sets up its own MariaDB repo: leave no trace of this one
-    rm -f "$list" "$key" /var/lib/apt/lists/archive.mariadb.org_mariadb-*
+    rm -f "$remote_list" "$key" /var/lib/apt/lists/archive.mariadb.org_mariadb-*
 
-    if [[ "$done_ok" == "true" ]]; then
-        echo "MariaDB packages pre-downloaded (attempt ${attempt})" | log
-    else
-        echo "MariaDB pre-download did not complete - continuing, the cPanel installer will download what is missing" | log
+    if [[ "$done_ok" != "true" ]]; then
+        rm -rf "$dir"
+        echo "MariaDB pre-download did not complete - continuing, the cPanel installer will download the packages itself" | log
+        return 0
     fi
+
+    # Turn the downloaded packages into a local apt repository
+    rm -rf "$dir/partial" "$dir/lock"
+    (
+        cd "$dir" || exit 1
+        for deb in *.deb; do
+            dpkg-deb -f "$deb"
+            echo "Filename: ./${deb}"
+            echo "Size: $(stat -c%s "$deb")"
+            echo "SHA256: $(sha256sum "$deb" | cut -d' ' -f1)"
+            echo
+        done > Packages
+    )
+    echo "deb [trusted=yes] file:${dir} ./" > "$MARIADB_PREDOWNLOAD_LIST"
+    echo "MariaDB packages pre-downloaded (attempt ${attempt}) and offered to apt from ${dir}" | log
+}
+
+remove_mariadb_predownload() {
+    rm -f "$MARIADB_PREDOWNLOAD_LIST" /var/lib/apt/lists/*mariadb-predownload*
+    rm -rf "$MARIADB_PREDOWNLOAD_DIR"
 }
 
 remove_gpg_wrapper() {
@@ -210,6 +238,7 @@ install_cpanel() {
     local exit_code=$?
 
     remove_gpg_wrapper
+    remove_mariadb_predownload
 
     # The cPanel installer can abort early (keyserver, unsupported OS, license...).
     # Stop here instead of reporting a finished install on a server without cPanel.
