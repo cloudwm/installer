@@ -29,9 +29,9 @@ waitOrStop 0 "Failed to extract application archive"
 rm -f $appPath/dokuwiki-stable.tgz
 
 echo "Setting directory permissions" | log
-chown -R www-data.www-data $appPath/data/
-chown -R www-data.www-data $appPath/conf/
-chown -R www-data.www-data $appPath/inc/
+chown -R www-data:www-data $appPath/data/
+chown -R www-data:www-data $appPath/conf/
+chown -R www-data:www-data $appPath/inc/
 chmod 0700  $appPath/data/
 chmod 0700  $appPath/conf/
 chmod 0700  $appPath/inc/

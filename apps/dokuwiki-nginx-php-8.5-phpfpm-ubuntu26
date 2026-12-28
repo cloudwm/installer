@@ -1,0 +1,127 @@
+#!/bin/bash
+
+if [ -f "include/startup.sh" ]; then
+    . include/startup.sh
+elif [ -f "../include/startup.sh" ]; then
+    . ../include/startup.sh
+fi
+
+# nginx and PHP-FPM for the DokuWiki contrib on Ubuntu 26.04.
+#
+# Both are installed here, from the Ubuntu 26.04 repository, rather than through
+# the shared services/ scripts the contrib uses on older releases, because those
+# do not work on 26.04:
+#   - services/nginx-latest-offirepo adds ppa:nginx/stable, which publishes
+#     nothing for 26.04 and leaves a broken apt source behind.
+#   - services/phpfpm-8.3-osrepo needs PHP 8.3, which is not available for
+#     26.04 (ppa:ondrej/php is frozen, the OS repository has PHP 8.5 only).
+
+nginxVersion=1.28
+phpVersion=8.5
+
+webRoot=/var/www/html
+
+export DEBIAN_FRONTEND=noninteractive
+
+apt-get update
+
+############################## rc.local ##############################
+
+# The Ubuntu 26.04 image has no /etc/rc.local. tweaks/php-fpm-autoconfig and
+# tweaks/cwm-description-autoconfig, which run later in this contrib, append
+# their first-boot scripts to it. A file they create themselves has no shebang
+# and is not executable, so systemd's rc-local.service never runs it.
+if [ ! -f /etc/rc.local ] && [ ! -f /etc/rc.local.bck ]; then
+    echo "Creating /etc/rc.local" | log
+    printf '#!/bin/bash\n' > /etc/rc.local
+    chmod 755 /etc/rc.local
+fi
+
+############################## nginx ##############################
+
+echo "Installing nginx from the OS repository" | log
+installPackage nginx-full
+waitOrStop 0 "Failed apt install: nginx-full"
+
+installedVersion=$(nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+' | head -1)
+if [ "$installedVersion" != "$nginxVersion" ]; then
+    echo "Expected nginx ${nginxVersion} from the OS repository but found '${installedVersion}'. This script is meant for Ubuntu 26.04." | log 1
+    exit 1
+fi
+
+echo "Changing ownership of $webRoot to www-data user" | log
+if [ -d "$webRoot" ]; then
+    chown -R www-data:www-data $webRoot
+fi
+
+tag nginx.success
+tag httpd.success
+
+############################## PHP-FPM ##############################
+
+echo "Installing php${phpVersion}-fpm from the OS repository" | log
+installPackage php${phpVersion}-fpm
+waitOrStop 0 "Failed apt install: php${phpVersion}-fpm"
+
+echo "Installing php${phpVersion} modules" | log
+# No php-json package: JSON is built into PHP 8.
+phpPackages=(
+    php${phpVersion}-cli
+    php${phpVersion}-bz2
+    php${phpVersion}-common
+    php${phpVersion}-curl
+    php${phpVersion}-gd
+    php${phpVersion}-mbstring
+    php${phpVersion}-mysql
+    php${phpVersion}-readline
+    php${phpVersion}-xml
+    php${phpVersion}-zip
+    php${phpVersion}-bcmath
+    php${phpVersion}-intl
+    php${phpVersion}-soap
+)
+installPackage "${phpPackages[@]}"
+waitOrStop 0 "Failed apt install: ${phpPackages[*]}"
+# installPackage reports only the last package, so check all of them.
+checkPackageInstalled "${phpPackages[@]}"
+
+echo "Configuring php-fpm to listen on 127.0.0.1:9000" | log
+sed -i "s/listen = \/run\/php\/php${phpVersion}-fpm.sock/listen = 127.0.0.1:9000/g" /etc/php/${phpVersion}/fpm/pool.d/www.conf
+grep -q "^listen = 127.0.0.1:9000" /etc/php/${phpVersion}/fpm/pool.d/www.conf
+waitOrStop 0 "php-fpm listen address was not changed to 127.0.0.1:9000"
+
+# tweaks/extras/php-fpm-autoconfig runs from /etc/rc.local on the first boot and
+# tunes php-fpm to the server's RAM. It needs two things to work with PHP 8.5 on
+# Ubuntu 26.04:
+#   - It reads the current setting with awk '/memory_limit/' and feeds the result
+#     to sed. The PHP 8.5 php.ini has a second matching line, "max_memory_limit = -1",
+#     which breaks that sed, so memory_limit is never set. -1 is PHP's built-in
+#     default, so removing the line changes nothing else.
+#   - It finds the service with "systemctl | grep fpm". rc-local.service starts in
+#     parallel with php-fpm, and a unit that is still starting is listed with a
+#     leading "●", which the script then tries to restart instead of php-fpm.
+#     Ordering rc-local after php-fpm avoids that.
+echo "Preparing php-fpm for the first-boot autoconfig" | log
+sed -i '/^max_memory_limit *=/d' /etc/php/${phpVersion}/fpm/php.ini
+mkdir -p /etc/systemd/system/rc-local.service.d
+cat << EOF > /etc/systemd/system/rc-local.service.d/after-php-fpm.conf
+[Unit]
+After=php${phpVersion}-fpm.service
+EOF
+
+echo "Restarting service to implement changes" | log
+systemctl enable php${phpVersion}-fpm
+systemctl restart php${phpVersion}-fpm
+waitOrStop 0 "Restarting fpm service failed"
+
+echo "Adding descriptions" | log
+descriptionAppend "PHP config files location: /etc/php/"
+descriptionAppend "PHP-FPM config files location: /etc/php/${phpVersion}/fpm/"
+descriptionAppend " "
+
+tag php.success
+tag php-fpm.success
+
+tagScript success
+
+exit 0
