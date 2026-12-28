@@ -20,13 +20,23 @@ waitOrStop 0 "Failed to install Docker dependencies"
 systemctl start docker
 systemctl enable docker
 
+# Ubuntu 26 has no standalone docker-compose (v1): there the package name resolves
+# to docker-compose-v2, which only provides the "docker compose" plugin.
+if docker compose version > /dev/null 2>&1; then
+    compose="docker compose"
+else
+    compose="docker-compose"
+fi
+
 echo "Creating Directus Database" | log
+# No explicit auth plugin: MySQL 8.4 (Ubuntu 26) does not load mysql_native_password.
 mysql --defaults-file=/root/.my.cnf -h localhost <<EOF
 CREATE DATABASE IF NOT EXISTS directus CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-CREATE USER IF NOT EXISTS 'directususer'@'localhost' IDENTIFIED WITH mysql_native_password BY '${ADMINPASSWORD}';
+CREATE USER IF NOT EXISTS 'directususer'@'localhost' IDENTIFIED BY '${ADMINPASSWORD}';
 GRANT ALL PRIVILEGES ON directus.* TO 'directususer'@'localhost';
 FLUSH PRIVILEGES;
 EOF
+waitOrStop 0 "Failed to create Directus database"
 
 echo "Setting up Directus Docker environment" | log
 appPath="/var/www/html/directus"
@@ -83,11 +93,13 @@ networks:
 EOF
 
 echo "Starting Directus Docker containers" | log
-docker-compose up -d
+${compose} up -d
 waitOrStop 0 "Failed to start Docker containers"
 
 echo "Setting permissions for Directus volumes" | log
-chown -R www-data:www-data $appPath/uploads $appPath/extensions
+# The Directus container runs as the "node" user (uid/gid 1000); with any other
+# owner it cannot write to uploads, so file uploads and /server/health fail.
+chown -R 1000:1000 $appPath/uploads $appPath/extensions
 chmod -R 755 $appPath/uploads $appPath/extensions
 
 echo "Configuring Nginx" | log
@@ -132,9 +144,9 @@ descriptionAppend "Admin: ${ADMINEMAIL} / ${ADMINPASSWORD}"
 descriptionAppend "Database: directus (directususer / ${ADMINPASSWORD})"
 descriptionAppend ""
 descriptionAppend "Commands:"
-descriptionAppend "  cd ${appPath} && docker compose logs -f directus" | log
-descriptionAppend "  cd ${appPath} && docker compose down" | log
-descriptionAppend "  cd ${appPath} && docker compose up -d" | log
+descriptionAppend "  cd ${appPath} && ${compose} logs -f directus" | log
+descriptionAppend "  cd ${appPath} && ${compose} down" | log
+descriptionAppend "  cd ${appPath} && ${compose} up -d" | log
 descriptionAppend "  sudo certbot renew" | log
 
 tagScript success
