@@ -9,6 +9,11 @@ fi
 DISCOURSE_DIR="/var/discourse"
 APP_NAME="app"
 MIN_FREE_GB=10
+# Hosts with less RAM than SWAP_BELOW_RAM_MB and less swap than MIN_SWAP_MB get
+# a swap file of SWAP_SIZE_MB (see the memory check below).
+SWAP_BELOW_RAM_MB=3500
+MIN_SWAP_MB=1000
+SWAP_SIZE_MB=2048
 # Container serves plain HTTP on this localhost-only port; host nginx terminates
 # TLS and reverse-proxies to it (see vhost below). This decouples Discourse from
 # its built-in Let's Encrypt template, which leaves nginx crash-looping (and the
@@ -31,6 +36,28 @@ if [ -z "$freeGB" ] || [ "$freeGB" -lt "$MIN_FREE_GB" ]; then
     exit 1
 fi
 echo "Free disk OK (${freeGB} GB)" | log
+
+# The bootstrap (rake db:migrate, asset build) needs about 2 GB of RAM + swap.
+# tweaks/ubuntu-sysctl-swap creates swap only on Ubuntu 18-24, so a 1 GB VM on
+# Ubuntu 26 has none and the kernel OOM-kills db:migrate (bootstrap exit 137).
+# Same rule as upstream discourse-setup: a small-RAM host must have swap.
+echo "Checking memory and swap" | log
+ramMB=$(free -m | awk '/^Mem:/ {print $2}')
+swapMB=$(free -m | awk '/^Swap:/ {print $2}')
+if [ "${ramMB:-0}" -lt "$SWAP_BELOW_RAM_MB" ] && [ "${swapMB:-0}" -lt "$MIN_SWAP_MB" ]; then
+    swapFile="/swapfile"
+    [ -e "$swapFile" ] && swapFile="/swapfile-discourse"
+    echo "RAM ${ramMB} MB, swap ${swapMB} MB: creating ${SWAP_SIZE_MB} MB swap file ${swapFile}" | log
+    fallocate -l "${SWAP_SIZE_MB}M" "$swapFile" || dd if=/dev/zero of="$swapFile" bs=1M count="$SWAP_SIZE_MB" status=none
+    chmod 600 "$swapFile"
+    mkswap "$swapFile" | log
+    swapon "$swapFile"
+    waitOrStop 0 "Failed to enable swap file ${swapFile}"
+    echo "${swapFile} none swap sw 0 0" >> /etc/fstab
+    swapon --show | log
+else
+    echo "Memory OK (RAM ${ramMB} MB, swap ${swapMB} MB)" | log
+fi
 
 echo "Updating system packages..." | log
 apt-get update -q
