@@ -384,27 +384,6 @@ disable_port_80() {
     echo "Port 80 disabled - all services SSL only" | log
 }
 
-prepare_final_shutdown() {
-    echo "Creating one-time shutdown service..." | log
-
-    cat <<EOF > /etc/systemd/system/post-install-shutdown.service
-[Unit]
-Description=Power off after first reboot
-After=multi-user.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/rm -f /etc/systemd/system/post-install-shutdown.service
-ExecStartPost=/usr/sbin/poweroff
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-    systemctl daemon-reload
-    systemctl enable post-install-shutdown.service
-}
-
 format_duration() {
     local seconds=$1
     printf '%02dh %02dm %02ds\n' $((seconds/3600)) $((seconds%3600/60)) $((seconds%60))
@@ -479,13 +458,12 @@ main() {
     local end_time=$(date +%s)
     local duration=$(format_duration $((end_time - start_time)))
     print_summary "$duration"
-
-    echo "Preparing for final power-off after reboot..." | log
-    prepare_final_shutdown
-
-    echo "Rebooting now. The system will power off automatically once it comes back up." | log
-    sleep 5
-    reboot
 }
 
 main
+
+# No reboot or power-off here: the installer still has steps to run after this
+# script, and the CWM provisioning wrapper powers the server off when it is done.
+# A reboot started from this script is still in progress when the wrapper calls
+# poweroff, so that call fails and the provisioning does not end the normal way.
+exit 0
