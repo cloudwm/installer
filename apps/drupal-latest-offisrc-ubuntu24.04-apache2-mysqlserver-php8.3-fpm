@@ -16,6 +16,7 @@ export HOME="${HOME:-/root}"
 export COMPOSER_HOME="${COMPOSER_HOME:-/root/.composer}"
 
 DRUPAL_DIR="/opt/drupal-site"
+DRUPAL_MAJOR=11
 DB_NAME="drupal_db"
 DB_USER="drupal_user"
 DB_PASS="${ADMINPASSWORD}"
@@ -79,11 +80,15 @@ install_drupal() {
     mkdir -p "$DRUPAL_DIR"
 
     echo "Installing Drupal via Composer..." | log
-    composer create-project --no-interaction drupal/recommended-project "$DRUPAL_DIR" </dev/null
+    # Drupal 12 needs PHP 8.5. This contrib runs PHP 8.3, so it installs the
+    # latest Drupal 11, the newest major version that supports PHP 8.3. Without
+    # the constraint Composer picks Drupal 12 and every page fails with HTTP 500.
+    composer create-project --no-interaction "drupal/recommended-project:^${DRUPAL_MAJOR}" "$DRUPAL_DIR" </dev/null
     if [ $? -ne 0 ] || [ ! -d "$DRUPAL_DIR/web/core" ]; then
         echo "Composer failed to install Drupal. Exiting." | log 1
         exit 1
     fi
+    echo "Drupal version: $(php -r 'require $argv[1]; echo Drupal::VERSION;' "$DRUPAL_DIR/web/core/lib/Drupal.php")" | log
 
     echo "Adjusting file permissions..." | log
     chown -Rf www-data:www-data "$DRUPAL_DIR"
@@ -177,6 +182,18 @@ EOF
 	echo "Apache configured and running." | log
 }
 
+verify_drupal() {
+    echo "Verifying the Drupal installer page through Apache..." | log
+    for i in $(seq 1 15); do
+        curl -kfsS -o /dev/null -H "Host: ${DOMAIN}" https://127.0.0.1/core/install.php 2>/dev/null && break
+        sleep 2
+    done
+    if ! curl -kfsS -o /dev/null -H "Host: ${DOMAIN}" https://127.0.0.1/core/install.php; then
+        echo "The Drupal installer page is not reachable through Apache on https. See /var/log/apache2/error.log. Exiting." | log 1
+        exit 1
+    fi
+}
+
 create_db() {
 	echo "Creating Drupal database and user..." | log
 	mysql <<MYSQL_SCRIPT
@@ -197,6 +214,7 @@ main () {
 	check_certs
 	create_db
 	config_apache
+	verify_drupal
 	
 	descriptionAppend "Drupal Results:"
 	descriptionAppend "---------------------"

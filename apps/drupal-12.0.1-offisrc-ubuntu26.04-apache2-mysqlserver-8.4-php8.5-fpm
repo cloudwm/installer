@@ -1,0 +1,460 @@
+#!/bin/bash
+
+if [ -f "include/startup.sh" ]; then
+    . include/startup.sh
+elif [ -f "../include/startup.sh" ]; then
+    . ../include/startup.sh
+fi
+
+# Drupal on Ubuntu 26.04 with Apache, MySQL and PHP-FPM.
+#
+# Requirements follow https://classic.drupal.org/docs/getting-started/system-requirements
+# (Drupal 12: PHP 8.5, Apache 2.4.7+ with mod_rewrite and AllowOverride All,
+# MySQL 8.0+ with InnoDB, Composer 2.7+).
+#
+# Apache, MySQL and PHP come from the Ubuntu 26.04 repository and are installed
+# here rather than through the shared scripts the Ubuntu 24.04 contrib uses:
+#   - services/mysqlserver-8.0-osrepo switches root to mysql_native_password,
+#     which MySQL 8.4 (the 26.04 version) has disabled by default.
+#   - Ubuntu 26.04 already ships PHP 8.5, so ppa:ondrej/php is not needed.
+# PHP runs as PHP-FPM behind Apache (mod_proxy_fcgi); mod_php is not installed.
+
+drupalVersion=12.0.1
+composerVersion=2.11.4
+# drupal/core-recommended 12.0.1 pins masterminds/html5 2.12.0. Security
+# advisories published on 2026-12-28 cover every release up to 2.13.0, and
+# Composer refuses to install an affected version. 2.13.1 is the first release
+# without them and is inside the range drupal/core itself accepts (^2.12.0), so
+# it is installed in place of the pinned one. Drop both variables and the
+# "composer require" that uses them once drupalVersion is a release whose
+# core-recommended pins a fixed version.
+html5Version=2.13.1
+html5PinnedVersion=2.12.0
+apacheVersion=2.4
+mysqlVersion=8.4
+phpVersion=8.5
+
+DRUPAL_DIR="/opt/drupal-site"
+DB_NAME="drupal_db"
+DB_USER="drupal_user"
+DOMAIN="${CWM_DOMAIN}"
+LE_DIR="/etc/letsencrypt/live/${DOMAIN}"
+
+export DEBIAN_FRONTEND=noninteractive
+export COMPOSER_ALLOW_SUPERUSER=1
+export COMPOSER_NO_INTERACTION=1
+export HOME="${HOME:-/root}"
+export COMPOSER_HOME="${COMPOSER_HOME:-/root/.composer}"
+
+if [ -z "${ADMINPASSWORD}" ] && [ -r /root/guest.conf ]; then
+    ADMINPASSWORD="$(grep -E '^password=' /root/guest.conf | cut -d'=' -f2-)"
+fi
+if [ -z "${ADMINPASSWORD}" ]; then
+    echo "ADMINPASSWORD is not set, cannot set the MySQL passwords" | log 1
+    exit 1
+fi
+if [ -z "${DOMAIN}" ]; then
+    echo "CWM_DOMAIN is not set, cannot configure the Apache virtual host" | log 1
+    exit 1
+fi
+DB_PASS="${ADMINPASSWORD}"
+EMAIL_ADDR="${ADMINEMAIL:-admin@${DOMAIN}}"
+
+# Escape the password for use inside a single-quoted SQL string.
+sqlPassword=${ADMINPASSWORD//\\/\\\\}
+sqlPassword=${sqlPassword//\'/\\\'}
+
+dependencies() {
+    # The MySQL install and Composer do not fit in RAM on the smallest servers.
+    swapTotal=$(free -m | awk '/Swap:/ {print $2}')
+    if [ "${swapTotal:-0}" -lt 500 ]; then
+        echo "Enabling temporary 2G swap file" | log
+        if [ ! -e /swapfile ]; then
+            fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile
+        fi
+        # an existing /swapfile (left by an earlier run) is only switched on again
+        swapon /swapfile
+        if [ $? -ne 0 ]; then
+            echo "Could not enable the temporary swap file, continuing without it" | log
+        fi
+    fi
+
+    # On a freshly booted machine unattended-upgrades can hold the dpkg lock.
+    echo "Waiting for apt/dpkg locks to be released" | log
+    for i in $(seq 1 60); do
+        if ! fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1; then
+            break
+        fi
+        sleep 5
+    done
+    apt-get update
+    waitOrStop 0 "Failed to update the apt package lists"
+
+    echo "Installing base dependencies" | log
+    # git and unzip are used by Composer to fetch packages.
+    basePackages=(curl unzip git)
+    installPackage "${basePackages[@]}"
+    waitOrStop 0 "Failed apt install: ${basePackages[*]}"
+    # installPackage reports only the last package, so check all of them.
+    checkPackageInstalled "${basePackages[@]}"
+
+    # The Ubuntu 26.04 image has no /etc/rc.local. tweaks/mysql-server-autoconfig
+    # and tweaks/cwm-description-autoconfig, which run later in this contrib,
+    # append their first-boot scripts to it. A file they create themselves has no
+    # shebang and is not executable, so systemd's rc-local.service never runs it.
+    if [ ! -f /etc/rc.local ] && [ ! -f /etc/rc.local.bck ]; then
+        echo "Creating /etc/rc.local" | log
+        printf '#!/bin/bash\n' > /etc/rc.local
+        chmod 755 /etc/rc.local
+    fi
+}
+
+check_apache() {
+    # apache2 itself is installed by tweaks/apache-letsencrypt-cert
+    checkPackageInstalled apache2
+
+    installedVersion=$(apache2 -v | grep -oE 'Apache/[0-9]+\.[0-9]+' | cut -d/ -f2)
+    if [ "$installedVersion" != "$apacheVersion" ]; then
+        echo "Expected Apache ${apacheVersion} from the OS repository but found '${installedVersion}'. This script is meant for Ubuntu 26.04." | log 1
+        exit 1
+    fi
+    echo "Apache version: $(apache2 -v | head -1)" | log
+
+    tag apache2.success
+    tag httpd.success
+}
+
+install_mysql() {
+    echo "Installing mysql-server from the OS repository" | log
+    installPackage mysql-server
+    waitOrStop 0 "Failed apt install: mysql-server"
+
+    installedVersion=$(mysqld --version | grep -oE '[0-9]+\.[0-9]+' | head -1)
+    if [ "$installedVersion" != "$mysqlVersion" ]; then
+        echo "Expected MySQL ${mysqlVersion} from the OS repository but found '${installedVersion}'. This script is meant for Ubuntu 26.04." | log 1
+        exit 1
+    fi
+
+    systemctl enable mysql.service
+    systemctl start mysql.service
+    waitOrStop 0 "Failed to start mysql service"
+
+    echo "Waiting for MySQL to accept connections" | log
+    for i in $(seq 1 30); do
+        mysqladmin --no-defaults -u root ping >/dev/null 2>&1 && break
+        sleep 2
+    done
+
+    echo "Set ~/.my.cnf root password for quick cli work" | log
+    if [ ! -f /root/.my.cnf ]; then
+        cat << EOF > /root/.my.cnf
+[client]
+user=root
+password="${ADMINPASSWORD}"
+EOF
+    fi
+    chmod 600 /root/.my.cnf
+
+    # The 8.4 package asks no debconf password questions: on the first run root
+    # logs in through auth_socket. On a rerun root already has the password, so
+    # fall back to ~/.my.cnf.
+    rootLogin=(--no-defaults -u root)
+    if ! mysql "${rootLogin[@]}" -e "SELECT 1" >/dev/null 2>&1; then
+        rootLogin=(--defaults-file=/root/.my.cnf -h localhost)
+    fi
+
+    echo "Setting MySQL root password and removing the test database" | log
+    # mysql_native_password is disabled in MySQL 8.4, so use caching_sha2_password.
+    mysql "${rootLogin[@]}" <<EOF
+ALTER USER 'root'@'localhost' IDENTIFIED WITH caching_sha2_password BY '${sqlPassword}';
+DROP DATABASE IF EXISTS test;
+FLUSH PRIVILEGES;
+EOF
+    waitOrStop 0 "Failed to set the MySQL root password"
+
+    echo "Setting some defaults to mysqld-installer.cnf" | log
+    # READ-COMMITTED is the transaction isolation level Drupal recommends.
+    if [ ! -f /etc/mysql/mysql.conf.d/mysqld-installer.cnf ]; then
+        cat << EOF > /etc/mysql/mysql.conf.d/mysqld-installer.cnf
+[mysqld]
+skip-name-resolve=1
+max_allowed_packet=256M
+transaction-isolation=READ-COMMITTED
+EOF
+    fi
+
+    echo "Restarting mysql.service" | log
+    systemctl restart mysql.service
+    waitOrStop 0 "Restart mysql service failed"
+
+    echo "Verifying MySQL root login with ~/.my.cnf" | log
+    for i in $(seq 1 30); do
+        mysql --defaults-file=/root/.my.cnf -h localhost -e "SELECT VERSION();" >/dev/null 2>&1 && break
+        sleep 2
+    done
+    mysql --defaults-file=/root/.my.cnf -h localhost -e "SELECT VERSION();" | log
+    waitOrStop 0 "MySQL root login with ~/.my.cnf failed"
+
+    descriptionAppend "mySQL Server Address: ${CWM_SERVERIP}"
+    descriptionAppend "mySQL Server Username: root"
+    descriptionAppend "mySQL Server Password: ${ADMINPASSWORD}"
+    descriptionAppend " "
+    descriptionAppend "mySQL Server config global files location: /etc/mysql/"
+    descriptionAppend "mySQL Server config user-specific file: ~/.my.cnf"
+    descriptionAppend " "
+
+    tag mysqld.success
+}
+
+install_php() {
+    echo "Installing PHP ${phpVersion} & plugins from the OS repository" | log
+    # php-fpm goes first: the php${phpVersion} metapackage would pull in mod_php.
+    installPackage php${phpVersion}-fpm
+    waitOrStop 0 "Failed apt install: php${phpVersion}-fpm"
+
+    # No php-json or php-opcache package: both are built into PHP 8.5.
+    phpPackages=(
+        php${phpVersion}-cli
+        php${phpVersion}-common
+        php${phpVersion}-mysql
+        php${phpVersion}-gd
+        php${phpVersion}-xml
+        php${phpVersion}-mbstring
+        php${phpVersion}-curl
+        php${phpVersion}-zip
+        php${phpVersion}-apcu
+    )
+    installPackage "${phpPackages[@]}"
+    waitOrStop 0 "Failed apt install: ${phpPackages[*]}"
+    checkPackageInstalled "${phpPackages[@]}"
+
+    echo "Validating PHP installation" | log
+    PHP_VERSION=$(php -v | grep "^PHP ${phpVersion}")
+    if [ -z "$PHP_VERSION" ]; then
+        echo "PHP ${phpVersion} is not installed correctly. Exiting." | log 1
+        exit 1
+    fi
+    echo "PHP version: $PHP_VERSION" | log
+
+    echo "Checking the PHP extensions Drupal requires" | log
+    missingExtensions=()
+    for extension in pdo_mysql gd dom simplexml xml json mbstring curl openssl tokenizer session "Zend OPcache"; do
+        php -m | grep -qix "$extension" || missingExtensions+=("$extension")
+    done
+    if [ ${#missingExtensions[@]} -ne 0 ]; then
+        echo "PHP extensions missing: ${missingExtensions[*]}. Exiting." | log 1
+        exit 1
+    fi
+
+    echo "Setting PHP memory_limit for Drupal" | log
+    cat << EOF > /etc/php/${phpVersion}/fpm/conf.d/99-drupal.ini
+; Added by CWM installer (apps/$(basename $0))
+memory_limit = 256M
+EOF
+
+    echo "Enabling php${phpVersion}-fpm service" | log
+    systemctl enable php${phpVersion}-fpm
+    systemctl restart php${phpVersion}-fpm
+    waitOrStop 0 "Failed to start php${phpVersion}-fpm"
+
+    descriptionAppend "PHP config files location: /etc/php/"
+    descriptionAppend "PHP-FPM config files location: /etc/php/${phpVersion}/fpm/"
+    descriptionAppend " "
+
+    tag php.success
+    tag php-fpm.success
+}
+
+install_composer() {
+    echo "Installing Composer ${composerVersion}" | log
+    rm -f /tmp/composer.phar
+    curlDownload https://getcomposer.org/download/${composerVersion}/composer.phar /tmp/composer.phar
+    install -m 755 /tmp/composer.phar /usr/local/bin/composer
+    waitOrStop 0 "Failed to install /usr/local/bin/composer"
+    rm -f /tmp/composer.phar
+
+    installedVersion=$(composer --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+    if [ "$installedVersion" != "$composerVersion" ]; then
+        echo "Composer ${composerVersion} not installed correctly (found '${installedVersion}'). Exiting." | log 1
+        exit 1
+    fi
+    echo "Composer Version: $(composer --version 2>/dev/null | head -1)" | log
+}
+
+install_drupal() {
+    if [ -e "$DRUPAL_DIR" ] && [ ! -d "$DRUPAL_DIR/web/core" ]; then
+        # left over from a failed run: create-project needs an empty directory
+        echo "Removing incomplete $DRUPAL_DIR" | log
+        rm -rf "$DRUPAL_DIR"
+    fi
+
+    echo "Creating Drupal ${drupalVersion} project via Composer" | log
+    composer create-project --no-interaction --no-install "drupal/recommended-project:${drupalVersion}" "$DRUPAL_DIR" </dev/null
+    if [ $? -ne 0 ] || [ ! -f "$DRUPAL_DIR/composer.json" ]; then
+        echo "Composer failed to create the Drupal project. Exiting." | log 1
+        exit 1
+    fi
+
+    echo "Replacing masterminds/html5 ${html5PinnedVersion} with ${html5Version} (security fix)" | log
+    # The inline alias lets ${html5Version} satisfy core-recommended's pin.
+    composer --working-dir="$DRUPAL_DIR" require --no-interaction --no-update "masterminds/html5:${html5Version} as ${html5PinnedVersion}" </dev/null
+    waitOrStop 0 "Failed to add masterminds/html5 ${html5Version} to composer.json"
+
+    echo "Installing Drupal ${drupalVersion} packages via Composer" | log
+    # The project template asks for drupal/core-* "^12". --with holds this
+    # install to the exact release without changing that range in composer.json,
+    # so "composer update" keeps working for later updates.
+    composer --working-dir="$DRUPAL_DIR" update --no-interaction --no-dev \
+        --with "drupal/core-recommended:${drupalVersion}" \
+        --with "drupal/core-composer-scaffold:${drupalVersion}" \
+        --with "drupal/core-project-message:${drupalVersion}" \
+        --with "drupal/core-recipe-unpack:${drupalVersion}" </dev/null
+    if [ $? -ne 0 ] || [ ! -d "$DRUPAL_DIR/web/core" ]; then
+        echo "Composer failed to install Drupal. Exiting." | log 1
+        exit 1
+    fi
+
+    installedVersion=$(php -r 'require $argv[1]; echo Drupal::VERSION;' "$DRUPAL_DIR/web/core/lib/Drupal.php")
+    if [ "$installedVersion" != "$drupalVersion" ]; then
+        echo "Drupal ${drupalVersion} not installed correctly (found '${installedVersion}'). Exiting." | log 1
+        exit 1
+    fi
+
+    echo "Adjusting file permissions" | log
+    chown -Rf www-data:www-data "$DRUPAL_DIR"
+
+    echo "Drupal ${drupalVersion} installation completed successfully." | log
+}
+
+check_certs() {
+    if [[ ! -f "${LE_DIR}/fullchain.pem" || ! -f "${LE_DIR}/privkey.pem" ]]; then
+        echo "Expected certs from apache-letsencrypt-cert tweak not found at ${LE_DIR}/. Exiting." | log 1
+        exit 1
+    fi
+}
+
+create_db() {
+    echo "Creating Drupal database and user" | log
+    mysql --defaults-file=/root/.my.cnf -h localhost <<EOF
+CREATE DATABASE IF NOT EXISTS ${DB_NAME} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER IF NOT EXISTS '${DB_USER}'@'localhost' IDENTIFIED WITH caching_sha2_password BY '${sqlPassword}';
+GRANT ALL PRIVILEGES ON ${DB_NAME}.* TO '${DB_USER}'@'localhost';
+FLUSH PRIVILEGES;
+EOF
+    waitOrStop 0 "Failed to create the Drupal database"
+}
+
+config_apache() {
+    echo "Configuring Apache Virtual Host" | log
+    # Clean URLs are handled by Drupal's own web/.htaccess (AllowOverride All).
+    cat > /etc/apache2/sites-available/drupal.conf <<EOF
+<VirtualHost *:80>
+    ServerAdmin ${EMAIL_ADDR}
+    DocumentRoot ${DRUPAL_DIR}/web
+    ServerName ${DOMAIN}
+    #ServerAlias www.${DOMAIN}
+
+    ErrorLog \${APACHE_LOG_DIR}/error.log
+    CustomLog \${APACHE_LOG_DIR}/access.log combined
+
+    # Redirect all HTTP traffic to HTTPS
+    RewriteEngine On
+    RewriteCond %{HTTPS} !=on
+    RewriteRule ^/?(.*) https://%{SERVER_NAME}/\$1 [R=301,L]
+</VirtualHost>
+
+<VirtualHost *:443>
+    ServerAdmin ${EMAIL_ADDR}
+    DocumentRoot ${DRUPAL_DIR}/web
+    ServerName ${DOMAIN}
+    #ServerAlias www.${DOMAIN}
+
+    ErrorLog \${APACHE_LOG_DIR}/error.log
+    CustomLog \${APACHE_LOG_DIR}/access.log combined
+
+    SSLEngine on
+    SSLCertificateFile ${LE_DIR}/fullchain.pem
+    SSLCertificateKeyFile ${LE_DIR}/privkey.pem
+
+    <Directory ${DRUPAL_DIR}/web>
+        Options FollowSymlinks
+        AllowOverride All
+        Require all granted
+    </Directory>
+</VirtualHost>
+EOF
+
+    # rewrite: clean URLs; headers and expires: used by Drupal's .htaccess;
+    # proxy_fcgi and setenvif: PHP-FPM (conf-available/php${phpVersion}-fpm.conf)
+    a2enmod rewrite ssl headers expires proxy_fcgi setenvif
+    waitOrStop 0 "Failed to enable the Apache modules"
+    a2enconf php${phpVersion}-fpm
+    waitOrStop 0 "Failed to enable the Apache php${phpVersion}-fpm configuration"
+    a2ensite drupal.conf
+    waitOrStop 0 "Failed to enable the Drupal Apache site"
+    a2dissite 000-default.conf
+
+    echo "Testing apache2 config" | log
+    if ! apache2ctl configtest >/tmp/apache2-configtest.log 2>&1; then
+        cat /tmp/apache2-configtest.log | log 1
+        echo "apache2 configtest failed. Exiting." | log 1
+        exit 1
+    fi
+    cat /tmp/apache2-configtest.log | log
+
+    # apache2 was stopped by apache-letsencrypt-cert (certbot standalone mode)
+    systemctl enable apache2
+    systemctl restart apache2 || { echo "apache2 failed to restart. See journalctl -u apache2." | log 1; exit 1; }
+    echo "Apache configured and running." | log
+}
+
+verify_drupal() {
+    echo "Verifying the Drupal installer page through Apache" | log
+    for i in $(seq 1 15); do
+        curl -kfsS -o /dev/null -H "Host: ${DOMAIN}" https://127.0.0.1/core/install.php 2>/dev/null && break
+        sleep 2
+    done
+    installerPage=$(curl -kfsS -H "Host: ${DOMAIN}" https://127.0.0.1/core/install.php)
+    waitOrStop 0 "The Drupal installer page is not reachable through Apache on https"
+    if ! grep -qi "drupal" <<< "$installerPage"; then
+        echo "https://${DOMAIN}/core/install.php did not return the Drupal installer page. Exiting." | log 1
+        exit 1
+    fi
+}
+
+main () {
+    dependencies
+    check_apache
+    install_mysql
+    install_php
+    install_composer
+    install_drupal
+    check_certs
+    create_db
+    config_apache
+    verify_drupal
+
+    descriptionAppend "Drupal Results:"
+    descriptionAppend "---------------------"
+    descriptionAppend ""
+    descriptionAppend "Drupal version: ${drupalVersion}"
+    descriptionAppend "Drupal project directory: ${DRUPAL_DIR} (web root: ${DRUPAL_DIR}/web)"
+    descriptionAppend "composer.json sets masterminds/html5 to ${html5Version} (security fix) in place of the ${html5PinnedVersion} that Drupal ${drupalVersion} pins. Remove that line before updating Drupal core."
+    descriptionAppend "Database host: localhost"
+    descriptionAppend "Database name: ${DB_NAME}"
+    descriptionAppend "Database Username: ${DB_USER}"
+    descriptionAppend "Database user Password: ${DB_PASS}"
+    descriptionAppend "=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-"
+    descriptionAppend ""
+    descriptionAppend "You can now finish the Drupal setup by visiting https://$DOMAIN in your web browser."
+    descriptionAppend ""
+
+    echo "Installation complete!" | log
+    echo "You can now finish the Drupal setup by visiting https://$DOMAIN in your web browser." | log
+}
+
+main
+
+tagScript success
+
+exit 0

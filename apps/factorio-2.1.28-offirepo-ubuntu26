@@ -1,0 +1,284 @@
+#!/bin/bash
+
+if [ -f "include/startup.sh" ]; then
+    . include/startup.sh
+elif [ -f "../include/startup.sh" ]; then
+    . ../include/startup.sh
+fi
+
+# Factorio dedicated (headless) server on Ubuntu 26.04, run from the official
+# factoriotools/factorio image with Docker CE and the Compose plugin from
+# Docker's own repository. nginx (installed by tweaks/nginx-letsencrypt-cert)
+# only serves a static page with the connect address: Factorio has no web UI.
+
+factorioVersion=2.1.28
+factorioImage="factoriotools/factorio:${factorioVersion}"
+appInstallDir=/opt/factorio
+dataDir=${appInstallDir}/data
+configDir=${dataDir}/config
+containerName=factorio
+FACTORIO_PORT=34197
+FACTORIO_RCON_PORT=27015
+maxPlayers=50
+
+. /etc/os-release
+if [ "${VERSION_ID}" != "26.04" ]; then
+    echo "This script is meant for Ubuntu 26.04, found '${VERSION_ID}'" | log 1
+    exit 1
+fi
+
+export DEBIAN_FRONTEND=noninteractive
+
+# On a freshly booted machine unattended-upgrades can hold the dpkg lock.
+echo "Waiting for apt/dpkg locks to be released" | log
+for i in $(seq 1 60); do
+    if ! fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1; then
+        break
+    fi
+    sleep 5
+done
+
+############################## Docker ##############################
+
+# Docker is installed here rather than through services/docker.io-latest-offirepo:
+# that script also installs the distro "docker-compose" package, which on Ubuntu 26
+# resolves to docker-compose-v2 and collides with docker-compose-plugin in dpkg.
+echo "Installing Docker and Docker Compose" | log
+apt-get update
+installPackage ca-certificates curl gnupg openssl
+waitOrStop 0 "Failed to install Docker prerequisites"
+
+mkdir -p /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
+test -s /etc/apt/keyrings/docker.gpg
+waitOrStop 0 "Docker repository key not downloaded"
+chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu ${VERSION_CODENAME} stable" > /etc/apt/sources.list.d/docker.list
+apt-get update
+
+installPackage docker-ce docker-ce-cli containerd.io docker-compose-plugin
+waitOrStop 0 "Docker didn't install successfully"
+
+echo "Enabling and starting Docker" | log
+systemctl enable docker
+systemctl start docker
+# The daemon may not accept connections right after it starts on a fresh box.
+for i in $(seq 1 12); do
+    docker info > /dev/null 2>&1 && break
+    sleep 5
+done
+docker info > /dev/null 2>&1
+waitOrStop 0 "Docker daemon is not ready"
+docker --version | log
+docker compose version | log
+waitOrStop 0 "Docker Compose is not available"
+
+############################## Factorio ##############################
+
+echo "Creating server directory: ${appInstallDir}" | log
+mkdir -p "${configDir}"
+
+echo "Pulling ${factorioImage}" | log
+docker pull "${factorioImage}" | log
+waitOrStop 0 "Failed to pull ${factorioImage}"
+
+# The image reads the RCON password from config/rconpw and the server name,
+# visibility and player limit from config/server-settings.json; it has no
+# environment variables for them. Both files are kept if they already exist.
+if [ ! -s "${configDir}/rconpw" ]; then
+    openssl rand -hex 32 | cut -c1-20 > "${configDir}/rconpw"
+fi
+chmod 600 "${configDir}/rconpw"
+RCON_PASSWORD=$(cat "${configDir}/rconpw")
+if [ -z "${RCON_PASSWORD}" ]; then
+    echo "Could not generate the RCON password" | log 1
+    exit 1
+fi
+
+# Start from the example that ships with this Factorio version, so the file is
+# always complete and valid for it. A public listing needs factorio.com
+# credentials and the server does not start without them, so the server is
+# unlisted until the owner adds "username" and "token" to the file.
+if [ ! -s "${configDir}/server-settings.json" ]; then
+    echo "Writing ${configDir}/server-settings.json" | log
+    docker run --rm --entrypoint jq "${factorioImage}" \
+        --arg name "${CWM_DOMAIN}" \
+        --arg description "Factorio ${factorioVersion} dedicated server" \
+        --argjson maxPlayers "${maxPlayers}" \
+        '.name = $name | .description = $description | .max_players = $maxPlayers | .visibility.public = false | .visibility.lan = true' \
+        /opt/factorio/data/server-settings.example.json > "${configDir}/server-settings.json"
+    waitOrStop 0 "Failed to write server-settings.json"
+    test -s "${configDir}/server-settings.json"
+    waitOrStop 0 "server-settings.json is empty"
+fi
+
+cat << EOF > ${appInstallDir}/.env
+FACTORIO_VERSION=${factorioVersion}
+FACTORIO_PORT=${FACTORIO_PORT}
+FACTORIO_RCON_PORT=${FACTORIO_RCON_PORT}
+# true: the Space Age expansion is enabled and players need to own it to join.
+DLC_SPACE_AGE=true
+EOF
+
+# The game port is the same inside and outside the container: the port the
+# server reports to clients is the one it listens on.
+cat << 'EOF' > ${appInstallDir}/docker-compose.yml
+services:
+  factorio:
+    image: factoriotools/factorio:${FACTORIO_VERSION}
+    container_name: factorio
+    restart: unless-stopped
+    ports:
+      - "${FACTORIO_PORT}:${FACTORIO_PORT}/udp"
+      - "${FACTORIO_RCON_PORT}:27015/tcp"
+    volumes:
+      - ./data:/factorio
+    environment:
+      - PORT=${FACTORIO_PORT}
+      - SAVE_NAME=dedicated
+      - GENERATE_NEW_SAVE=true
+      - LOAD_LATEST_SAVE=true
+      - DLC_SPACE_AGE=${DLC_SPACE_AGE}
+EOF
+
+# Docker publishes the ports past ufw by itself; the rules keep "ufw status"
+# in line with what is reachable.
+if command -v ufw > /dev/null 2>&1; then
+    ufw allow ${FACTORIO_PORT}/udp | log
+    ufw allow ${FACTORIO_RCON_PORT}/tcp | log
+fi
+
+echo "Starting Factorio server" | log
+cd ${appInstallDir}
+docker compose up -d
+waitOrStop 0 "Failed to start Factorio server"
+
+# The first start generates the map. The image's own health check talks to the
+# server over RCON, so "healthy" means the game is up and RCON works.
+echo "Waiting for the Factorio server to become healthy" | log
+factorioHealth=""
+for i in $(seq 1 90); do
+    factorioHealth=$(docker inspect -f '{{.State.Health.Status}}' ${containerName} 2>/dev/null)
+    [ "${factorioHealth}" = "healthy" ] && break
+    sleep 5
+done
+if [ "${factorioHealth}" != "healthy" ]; then
+    docker logs --tail 40 ${containerName} 2>&1 | log
+    echo "Factorio server did not become healthy (state: '${factorioHealth}')" | log 1
+    exit 1
+fi
+
+installedVersion=$(docker exec ${containerName} /opt/factorio/bin/x64/factorio --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+if [ "${installedVersion}" != "${factorioVersion}" ]; then
+    echo "Expected Factorio ${factorioVersion} but the server runs '${installedVersion}'" | log 1
+    exit 1
+fi
+echo "Factorio ${installedVersion} is running" | log
+
+############################## Landing page ##############################
+
+# The RCON password is deliberately not on this page: the page is public and
+# the password gives full control of the server. It is in the server
+# description and in ${configDir}/rconpw.
+echo "Writing Factorio landing page" | log
+mkdir -p /var/www/factorio
+cat << 'EOF' > /var/www/factorio/index.html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Factorio Server — __DOMAIN__</title>
+<style>
+  body { font-family: 'Helvetica Neue', Arial, sans-serif; margin: 0; padding: 40px 20px; background: #121212; color: #E0E0E0; min-height: 100vh; }
+  .card { max-width: 640px; margin: 0 auto; background: #1E1E1E; border-radius: 12px; padding: 32px; box-shadow: 0 8px 24px rgba(0,0,0,0.4); }
+  h1 { margin: 0 0 8px; color: #F5A940; font-size: 28px; }
+  .sub { color: #888; margin-bottom: 24px; }
+  .row { background: #000; border: 1px solid #169307; border-radius: 6px; padding: 14px 16px; margin: 10px 0; font-family: 'Courier New', monospace; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  .label { color: #888; font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; }
+  .value { color: #00cc00; font-size: 16px; word-break: break-all; }
+  .copy { background: #169307; color: #fff; border: none; padding: 6px 12px; border-radius: 4px; cursor: pointer; font-size: 12px; }
+  .copy:hover { background: #1eb009; }
+  .note { color: #888; font-size: 13px; margin-top: 24px; line-height: 1.5; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Factorio Dedicated Server</h1>
+    <div class="sub">This is a game server. Connect from inside Factorio — there is no web UI.</div>
+
+    <div class="row">
+      <div>
+        <div class="label">In-game address</div>
+        <div class="value" id="addr">__DOMAIN__:__PORT__</div>
+      </div>
+      <button class="copy" onclick="navigator.clipboard.writeText(document.getElementById('addr').innerText)">Copy</button>
+    </div>
+
+    <div class="row">
+      <div>
+        <div class="label">Game version</div>
+        <div class="value">__VERSION__</div>
+      </div>
+    </div>
+
+    <div class="note">In Factorio: <em>Multiplayer → Connect to address</em>, paste the address above.</div>
+  </div>
+</body>
+</html>
+EOF
+sed -i "s|__DOMAIN__|${CWM_DOMAIN}|g; s|__PORT__|${FACTORIO_PORT}|g; s|__VERSION__|${factorioVersion}|g" /var/www/factorio/index.html
+
+echo "Writing nginx vhost for Factorio landing page" | log
+cat << EOF > /etc/nginx/sites-available/factorio
+server {
+    listen 80;
+    server_name ${CWM_DOMAIN};
+    return 301 https://\$server_name\$request_uri;
+}
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name ${CWM_DOMAIN};
+    ssl_certificate     /etc/letsencrypt/live/${CWM_DOMAIN}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${CWM_DOMAIN}/privkey.pem;
+
+    root /var/www/factorio;
+    index index.html;
+
+    location / {
+        try_files \$uri \$uri/ =404;
+    }
+}
+EOF
+ln -sf /etc/nginx/sites-available/factorio /etc/nginx/sites-enabled/factorio
+rm -f /etc/nginx/sites-enabled/default
+nginx -t 2>&1 | log
+waitOrStop 0 "nginx configuration test failed"
+# nginx was stopped by nginx-letsencrypt-cert (certbot standalone mode)
+systemctl enable nginx
+systemctl restart nginx
+waitOrStop 0 "Failed to restart nginx for Factorio landing page"
+
+descriptionAppend "Factorio ${factorioVersion} dedicated server"
+descriptionAppend "Connect in-game: ${CWM_DOMAIN}:${FACTORIO_PORT}"
+descriptionAppend "Web: https://${CWM_DOMAIN}/"
+descriptionAppend "RCON: ${FACTORIO_RCON_PORT} | Password: ${RCON_PASSWORD}"
+descriptionAppend "Data: ${dataDir}"
+descriptionAppend "Server settings: ${configDir}/server-settings.json"
+descriptionAppend "Docker Compose: ${appInstallDir}/docker-compose.yml"
+descriptionAppend " "
+descriptionAppend "The server is not listed in the public server browser. To list it, set"
+descriptionAppend "\"username\", \"token\" and visibility \"public\": true in server-settings.json."
+descriptionAppend " "
+descriptionAppend "Commands:"
+descriptionAppend "  docker compose -f ${appInstallDir}/docker-compose.yml logs -f"
+descriptionAppend "  docker compose -f ${appInstallDir}/docker-compose.yml restart"
+descriptionAppend "  docker compose -f ${appInstallDir}/docker-compose.yml down"
+descriptionAppend "  docker compose -f ${appInstallDir}/docker-compose.yml up -d"
+descriptionAppend "  docker exec ${containerName} rcon /players"
+descriptionAppend " "
+descriptionAppend "Tip: Edit .env or docker-compose.yml → then 'up -d' to apply."
+
+tagScript success
+exit 0
