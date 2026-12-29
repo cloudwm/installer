@@ -87,6 +87,7 @@ RUN_USER = ${GITEA_USER}
 [server]
 DOMAIN           = ${CWM_DOMAIN}
 ROOT_URL         = https://${CWM_DOMAIN}/
+HTTP_ADDR        = 127.0.0.1
 HTTP_PORT        = ${GITEA_PORT}
 SSH_DOMAIN       = ${CWM_DOMAIN}
 SSH_PORT         = ${GITEA_SSH_PORT}
@@ -216,11 +217,23 @@ switch_nginx_to_proxy() {
     # Remove conflicting default/install site
     rm -f /etc/nginx/sites-enabled/installProgress.conf
 
-        cat > "$nginx_conf" <<EOF
+    # Gitea is served only on https://${CWM_DOMAIN}. Any other request
+    # (plain http, the server IP, any other hostname) is redirected there.
+    cat > "$nginx_conf" <<EOF
 server {
-    listen 80;
-    server_name ${CWM_DOMAIN};
-    return 301 https://\$server_name\$request_uri;
+    listen 80 default_server;
+    server_name _;
+    return 301 https://${CWM_DOMAIN}\$request_uri;
+}
+
+server {
+    listen 443 ssl default_server;
+    server_name _;
+
+    ssl_certificate     ${LE_DIR}/fullchain.pem;
+    ssl_certificate_key ${LE_DIR}/privkey.pem;
+
+    return 301 https://${CWM_DOMAIN}\$request_uri;
 }
 
 server {
