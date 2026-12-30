@@ -1,0 +1,223 @@
+#!/bin/bash
+
+if [ -f "include/startup.sh" ]; then
+    . include/startup.sh
+elif [ -f "../include/startup.sh" ]; then
+    . ../include/startup.sh
+fi
+
+# Jenkins LTS on Ubuntu 26.04 from the official Jenkins repository, running on
+# OpenJDK 25 from the OS repository. nginx (installed by
+# tweaks/nginx-letsencrypt-cert) terminates TLS and proxies to Jenkins, which
+# listens on 127.0.0.1 only.
+
+# debian-stable rotates older releases out of its index, so bump this to a
+# version listed in https://pkg.jenkins.io/debian-stable/binary/Packages when
+# the install fails with "Version ... was not found".
+jenkinsVersion=2.580.3
+jenkinsRepoKeyUrl=https://pkg.jenkins.io/debian-stable/jenkins.io-2026.key
+jenkinsRepoKey=/etc/apt/keyrings/jenkins-keyring.asc
+# Jenkins 2.580 runs on Java 21 or 25; 25 is the one supported longer.
+javaPackage=openjdk-25-jre-headless
+javaMajor=25
+jenkinsHome=/var/lib/jenkins
+JENKINS_PORT=8080
+
+. /etc/os-release
+if [ "${VERSION_ID}" != "26.04" ]; then
+    echo "This script is meant for Ubuntu 26.04, found '${VERSION_ID}'" | log 1
+    exit 1
+fi
+
+export DEBIAN_FRONTEND=noninteractive
+
+# On a freshly booted machine unattended-upgrades can hold the dpkg lock.
+echo "Waiting for apt/dpkg locks to be released" | log
+for i in $(seq 1 60); do
+    if ! fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1; then
+        break
+    fi
+    sleep 5
+done
+
+############################## Java ##############################
+
+echo "Installing ${javaPackage}" | log
+apt-get update
+installPackage ca-certificates curl fontconfig "${javaPackage}"
+waitOrStop 0 "Failed apt install: ${javaPackage}"
+
+installedJava=$(java -version 2>&1 | grep -oE 'version "[0-9]+' | grep -oE '[0-9]+$')
+if [ "${installedJava}" != "${javaMajor}" ]; then
+    echo "Expected Java ${javaMajor} but 'java' is version '${installedJava}'" | log 1
+    exit 1
+fi
+
+############################## Jenkins ##############################
+
+echo "Setting jenkins repository and key" | log
+install -m 0755 -d /etc/apt/keyrings
+curlDownload "${jenkinsRepoKeyUrl}" "${jenkinsRepoKey}"
+chmod a+r "${jenkinsRepoKey}"
+echo "deb [signed-by=${jenkinsRepoKey}] https://pkg.jenkins.io/debian-stable binary/" \
+    > /etc/apt/sources.list.d/jenkins.list
+apt-get update
+
+# The package starts Jenkins as soon as it is installed, so the settings have
+# to be in place first. The systemd unit does not read /etc/default/jenkins;
+# a drop-in is the way to configure it.
+# The first start unpacks the war and can take longer than systemd's default
+# 90 seconds on a small server.
+echo "Writing jenkins systemd drop-in" | log
+mkdir -p /etc/systemd/system/jenkins.service.d
+cat << EOF > /etc/systemd/system/jenkins.service.d/override.conf
+[Service]
+Environment="JENKINS_PORT=${JENKINS_PORT}"
+Environment="JENKINS_LISTEN_ADDRESS=127.0.0.1"
+TimeoutStartSec=600
+EOF
+
+echo "Installing jenkins ${jenkinsVersion}" | log
+installPackage "jenkins=${jenkinsVersion}"
+waitOrStop 0 "Failed apt install: jenkins=${jenkinsVersion}"
+
+installedVersion=$(dpkg-query -W -f='${Version}' jenkins 2>/dev/null)
+if [ "${installedVersion}" != "${jenkinsVersion}" ]; then
+    echo "Expected Jenkins ${jenkinsVersion} but the installed package is '${installedVersion}'" | log 1
+    exit 1
+fi
+
+systemctl daemon-reload
+systemctl enable jenkins
+systemctl is-active --quiet jenkins || systemctl start jenkins
+waitOrStop 0 "Failed to start jenkins"
+
+# The login page answers once Jenkins has finished starting; the version it
+# reports in the X-Jenkins header is the one that is really running.
+echo "Waiting for Jenkins to answer on 127.0.0.1:${JENKINS_PORT}" | log
+runningVersion=""
+for i in $(seq 1 60); do
+    runningVersion=$(curl -fsS -o /dev/null -D - --max-time 10 "http://127.0.0.1:${JENKINS_PORT}/login" 2>/dev/null | tr -d '\r' | awk -F': ' 'tolower($1) == "x-jenkins" {print $2}')
+    [ -n "${runningVersion}" ] && break
+    sleep 5
+done
+if [ "${runningVersion}" != "${jenkinsVersion}" ]; then
+    journalctl -u jenkins --no-pager -n 40 2>&1 | log
+    echo "Expected Jenkins ${jenkinsVersion} to answer on port ${JENKINS_PORT}, got '${runningVersion}'" | log 1
+    exit 1
+fi
+echo "Jenkins ${runningVersion} is running" | log
+
+unlockKey=""
+for i in $(seq 1 24); do
+    if [ -s "${jenkinsHome}/secrets/initialAdminPassword" ]; then
+        unlockKey=$(cat "${jenkinsHome}/secrets/initialAdminPassword")
+        break
+    fi
+    sleep 5
+done
+if [ -z "${unlockKey}" ]; then
+    echo "Jenkins unlock key not found in ${jenkinsHome}/secrets/initialAdminPassword" | log 1
+    exit 1
+fi
+
+############################## Nginx ##############################
+
+if [ ! -s "/etc/letsencrypt/live/${CWM_DOMAIN}/fullchain.pem" ] || [ ! -s "/etc/letsencrypt/live/${CWM_DOMAIN}/privkey.pem" ]; then
+    echo "No certificate found in /etc/letsencrypt/live/${CWM_DOMAIN}" | log 1
+    exit 1
+fi
+
+# The proxy settings follow the Jenkins reverse proxy guide for nginx. The
+# Connection/Upgrade headers are what WebSocket agents need.
+echo "Writing nginx vhost for Jenkins" | log
+cat << EOF > /etc/nginx/sites-available/jenkins
+upstream jenkins {
+    keepalive 32;
+    server 127.0.0.1:${JENKINS_PORT} fail_timeout=0;
+}
+
+map \$http_upgrade \$jenkins_connection_upgrade {
+    default upgrade;
+    '' close;
+}
+
+server {
+    listen 80;
+    server_name ${CWM_DOMAIN};
+    return 301 https://\$host\$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name ${CWM_DOMAIN};
+    ssl_certificate     /etc/letsencrypt/live/${CWM_DOMAIN}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${CWM_DOMAIN}/privkey.pem;
+
+    # pass through headers from Jenkins that nginx considers invalid
+    ignore_invalid_headers off;
+
+    location / {
+        sendfile off;
+        proxy_pass         http://jenkins;
+        proxy_redirect     default;
+        proxy_http_version 1.1;
+
+        proxy_set_header   Connection        \$jenkins_connection_upgrade;
+        proxy_set_header   Upgrade           \$http_upgrade;
+
+        proxy_set_header   Host              \$http_host;
+        proxy_set_header   X-Real-IP         \$remote_addr;
+        proxy_set_header   X-Forwarded-For   \$proxy_add_x_forwarded_for;
+        proxy_set_header   X-Forwarded-Proto \$scheme;
+        proxy_max_temp_file_size 0;
+
+        # plugin (.hpi) uploads are larger than the 1m default
+        client_max_body_size    100m;
+        client_body_buffer_size 128k;
+
+        proxy_connect_timeout   90;
+        proxy_send_timeout      90;
+        proxy_read_timeout      90;
+        # required for the HTTP-based CLI
+        proxy_request_buffering off;
+        proxy_buffering         off;
+    }
+}
+EOF
+
+ln -sf /etc/nginx/sites-available/jenkins /etc/nginx/sites-enabled/jenkins
+rm -f /etc/nginx/sites-enabled/default
+nginx -t 2>&1 | log
+waitOrStop 0 "nginx configuration test failed"
+# nginx was stopped by nginx-letsencrypt-cert (certbot standalone mode)
+systemctl enable nginx
+systemctl restart nginx
+waitOrStop 0 "Failed to restart nginx"
+
+proxiedVersion=$(curl -fsSk -o /dev/null -D - --max-time 15 --resolve "${CWM_DOMAIN}:443:127.0.0.1" "https://${CWM_DOMAIN}/login" 2>/dev/null | tr -d '\r' | awk -F': ' 'tolower($1) == "x-jenkins" {print $2}')
+if [ "${proxiedVersion}" != "${jenkinsVersion}" ]; then
+    echo "Jenkins is not reachable through nginx (got version '${proxiedVersion}')" | log 1
+    exit 1
+fi
+
+echo "Adding descriptions" | log
+descriptionAppend "Jenkins ${jenkinsVersion} (LTS)"
+descriptionAppend "Jenkins Web UI: https://${CWM_DOMAIN}/"
+descriptionAppend "Jenkins Unlock key: ${unlockKey}"
+descriptionAppend "The unlock key is asked for once, on the first visit, and is also in ${jenkinsHome}/secrets/initialAdminPassword"
+descriptionAppend " "
+descriptionAppend "Jenkins home: ${jenkinsHome}"
+descriptionAppend "Jenkins settings: /etc/systemd/system/jenkins.service.d/override.conf"
+descriptionAppend "Nginx vhost: /etc/nginx/sites-available/jenkins"
+descriptionAppend " "
+descriptionAppend "Commands:"
+descriptionAppend "  systemctl status jenkins"
+descriptionAppend "  systemctl restart jenkins"
+descriptionAppend "  journalctl -u jenkins -f"
+descriptionAppend " "
+
+tagScript success
+
+exit 0
