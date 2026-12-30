@@ -1,0 +1,521 @@
+#!/bin/bash
+
+if [ -f "include/startup.sh" ]; then
+    . include/startup.sh
+elif [ -f "../include/startup.sh" ]; then
+    . ../include/startup.sh
+fi
+
+# Joomla on Ubuntu 26.04 with nginx, MySQL and PHP-FPM.
+#
+# Requirements follow https://manual.joomla.org/docs/get-started/technical-requirements/
+# (Joomla 6: PHP 8.3+, MySQL 8.0.13+, nginx 1.21+).
+#
+# nginx, MySQL and PHP-FPM are installed here, from the Ubuntu 26.04 repository,
+# rather than through the shared services/ scripts the older Joomla contribs
+# use, because those do not work on 26.04:
+#   - services/nginx-latest-offirepo adds ppa:nginx/stable, which publishes
+#     nothing for 26.04 and leaves a broken apt source behind.
+#   - services/mysqlserver-8.0-osrepo switches root to mysql_native_password,
+#     which MySQL 8.4 (the 26.04 version) has disabled by default.
+#   - services/phpfpm-8.3-osrepo needs PHP 8.3, which is not available for 26.04.
+#
+# Joomla is set up with its own command line installer (installation/joomla.php),
+# so no database dump or configuration.php template is kept in this repository.
+
+joomlaVersion=6.2.2
+# sha256 of Joomla_${joomlaVersion}-Stable-Full_Package.tar.gz, as published on
+# https://downloads.joomla.org/api/v1/signatures/cms/6-2-2
+joomlaSha256=b8987dfdef77427af23f5133670d847411f922fceefac24154a191905fb32283
+nginxVersion=1.28
+mysqlVersion=8.4
+phpVersion=8.5
+
+appPath=/var/www/html
+dbName=joomla
+dbUser=joomla
+dbPrefix=joomla_
+adminUser=admin
+siteName="Joomla"
+LE_DIR="/etc/letsencrypt/live/${CWM_DOMAIN}"
+phpFpmSocket=/run/php/php${phpVersion}-fpm.sock
+# Only this script uses this file, so finding it means an earlier run left it.
+tempSwapFile=/swapfile-joomla-install
+rootDir=$(rootDir)
+
+. /etc/os-release
+if [ "${VERSION_ID}" != "26.04" ]; then
+    echo "This script is meant for Ubuntu 26.04, found '${VERSION_ID}'" | log 1
+    exit 1
+fi
+
+if [ -z "${ADMINPASSWORD}" ] && [ -r /root/guest.conf ]; then
+    ADMINPASSWORD="$(grep -E '^password=' /root/guest.conf | cut -d'=' -f2-)"
+fi
+if [ -z "${ADMINPASSWORD}" ]; then
+    echo "ADMINPASSWORD is not set, cannot set the MySQL and Joomla passwords" | log 1
+    exit 1
+fi
+if [ -z "${CWM_DOMAIN}" ]; then
+    echo "CWM_DOMAIN is not set, cannot configure the nginx virtual host" | log 1
+    exit 1
+fi
+export ADMINPASSWORD
+adminEmail="${ADMINEMAIL:-admin@${CWM_DOMAIN}}"
+
+# Escape the password for use inside a single-quoted SQL string.
+sqlPassword=${ADMINPASSWORD//\\/\\\\}
+sqlPassword=${sqlPassword//\'/\\\'}
+
+export DEBIAN_FRONTEND=noninteractive
+
+# tweaks/ubuntu-sysctl-swap creates no swap on Ubuntu 26.04, and the MySQL
+# install does not fit in RAM on the smallest servers. The file is removed
+# again at the end of this script.
+swapTotal=$(free -m | awk '/Swap:/ {print $2}')
+if [ "${swapTotal:-0}" -lt 500 ]; then
+    echo "Enabling temporary 2G swap file" | log
+    if [ ! -e "$tempSwapFile" ]; then
+        fallocate -l 2G "$tempSwapFile" && chmod 600 "$tempSwapFile" && mkswap "$tempSwapFile"
+    fi
+    swapon "$tempSwapFile"
+    if [ $? -ne 0 ]; then
+        echo "Could not enable the temporary swap file, continuing without it" | log
+    fi
+fi
+
+# On a freshly booted machine unattended-upgrades can hold the dpkg lock.
+echo "Waiting for apt/dpkg locks to be released" | log
+for i in $(seq 1 60); do
+    if ! fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1; then
+        break
+    fi
+    sleep 5
+done
+apt-get update
+waitOrStop 0 "Failed to update the apt package lists"
+
+############################## rc.local ##############################
+
+# The Ubuntu 26.04 image has no /etc/rc.local. tweaks/php-fpm-autoconfig,
+# tweaks/mysql-server-autoconfig and tweaks/cwm-description-autoconfig, which
+# run later in this contrib, append their first-boot scripts to it. A file they
+# create themselves has no shebang and is not executable, so systemd's
+# rc-local.service never runs it.
+if [ ! -f /etc/rc.local ] && [ ! -f /etc/rc.local.bck ]; then
+    echo "Creating /etc/rc.local" | log
+    printf '#!/bin/bash\n' > /etc/rc.local
+    chmod 755 /etc/rc.local
+fi
+
+############################## nginx ##############################
+
+# nginx itself is installed by tweaks/nginx-letsencrypt-cert; this is a no-op
+# then, and installs it when this script is run without that tweak.
+echo "Installing nginx from the OS repository" | log
+installPackage nginx curl
+waitOrStop 0 "Failed apt install: nginx curl"
+checkPackageInstalled nginx curl
+
+installedVersion=$(nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+' | head -1)
+if [ "$installedVersion" != "$nginxVersion" ]; then
+    echo "Expected nginx ${nginxVersion} from the OS repository but found '${installedVersion}'. This script is meant for Ubuntu 26.04." | log 1
+    exit 1
+fi
+
+if [[ ! -f "${LE_DIR}/fullchain.pem" || ! -f "${LE_DIR}/privkey.pem" ]]; then
+    echo "Expected certs from the nginx-letsencrypt-cert tweak not found at ${LE_DIR}/. Exiting." | log 1
+    exit 1
+fi
+
+tag nginx.success
+tag httpd.success
+
+############################## MySQL ##############################
+
+echo "Installing mysql-server from the OS repository" | log
+installPackage mysql-server
+waitOrStop 0 "Failed apt install: mysql-server"
+
+installedVersion=$(mysqld --version | grep -oE '[0-9]+\.[0-9]+' | head -1)
+if [ "$installedVersion" != "$mysqlVersion" ]; then
+    echo "Expected MySQL ${mysqlVersion} from the OS repository but found '${installedVersion}'. This script is meant for Ubuntu 26.04." | log 1
+    exit 1
+fi
+
+systemctl enable mysql.service
+systemctl start mysql.service
+waitOrStop 0 "Failed to start mysql service"
+
+echo "Waiting for MySQL to accept connections" | log
+for i in $(seq 1 30); do
+    mysqladmin --no-defaults -u root ping >/dev/null 2>&1 && break
+    sleep 2
+done
+
+echo "Set ~/.my.cnf root password for quick cli work" | log
+if [ ! -f /root/.my.cnf ]; then
+    cat << EOF > /root/.my.cnf
+[client]
+user=root
+password="${ADMINPASSWORD}"
+EOF
+fi
+chmod 600 /root/.my.cnf
+
+# The 8.4 package asks no debconf password questions: on the first run root
+# logs in through auth_socket. On a rerun root already has the password, so
+# fall back to ~/.my.cnf.
+rootLogin=(--no-defaults -u root)
+if ! mysql "${rootLogin[@]}" -e "SELECT 1" >/dev/null 2>&1; then
+    rootLogin=(--defaults-file=/root/.my.cnf -h localhost)
+fi
+
+echo "Setting MySQL root password and removing the test database" | log
+# mysql_native_password is disabled in MySQL 8.4, so use caching_sha2_password.
+mysql "${rootLogin[@]}" <<EOF
+ALTER USER 'root'@'localhost' IDENTIFIED WITH caching_sha2_password BY '${sqlPassword}';
+DROP DATABASE IF EXISTS test;
+FLUSH PRIVILEGES;
+EOF
+waitOrStop 0 "Failed to set the MySQL root password"
+
+echo "Setting some defaults to mysqld-installer.cnf" | log
+if [ ! -f /etc/mysql/mysql.conf.d/mysqld-installer.cnf ]; then
+
+cat << EOF > /etc/mysql/mysql.conf.d/mysqld-installer.cnf
+[mysqld]
+skip-name-resolve=1
+max_allowed_packet=256M
+EOF
+
+fi
+
+echo "Restarting mysql.service" | log
+systemctl restart mysql.service
+waitOrStop 0 "Restart mysql service failed"
+
+echo "Verifying MySQL root login with ~/.my.cnf" | log
+for i in $(seq 1 30); do
+    mysql --defaults-file=/root/.my.cnf -h localhost -e "SELECT VERSION();" >/dev/null 2>&1 && break
+    sleep 2
+done
+mysql --defaults-file=/root/.my.cnf -h localhost -e "SELECT VERSION();" | log
+waitOrStop 0 "MySQL root login with ~/.my.cnf failed"
+
+descriptionAppend "mySQL Server Address: ${CWM_SERVERIP}"
+descriptionAppend "mySQL Server Username: root"
+descriptionAppend "mySQL Server Password: ${ADMINPASSWORD}"
+descriptionAppend " "
+descriptionAppend "mySQL Server config global files location: /etc/mysql/"
+descriptionAppend "mySQL Server config user-specific file: ~/.my.cnf"
+descriptionAppend " "
+
+tag mysqld.success
+
+############################## PHP-FPM ##############################
+
+echo "Installing php${phpVersion}-fpm from the OS repository" | log
+installPackage php${phpVersion}-fpm
+waitOrStop 0 "Failed apt install: php${phpVersion}-fpm"
+
+echo "Installing php${phpVersion} modules" | log
+# No php-json or php-opcache package: both are built into PHP 8.5.
+phpPackages=(
+    php${phpVersion}-cli
+    php${phpVersion}-common
+    php${phpVersion}-mysql
+    php${phpVersion}-xml
+    php${phpVersion}-mbstring
+    php${phpVersion}-gd
+    php${phpVersion}-curl
+    php${phpVersion}-zip
+    php${phpVersion}-intl
+)
+installPackage "${phpPackages[@]}"
+waitOrStop 0 "Failed apt install: ${phpPackages[*]}"
+# installPackage reports only the last package, so check all of them.
+checkPackageInstalled "${phpPackages[@]}"
+
+echo "Checking the PHP extensions Joomla uses" | log
+missingExtensions=()
+for extension in mysqli pdo_mysql json simplexml dom xml zlib gd mbstring curl zip intl openssl "Zend OPcache"; do
+    php -m | grep -qix "$extension" || missingExtensions+=("$extension")
+done
+if [ ${#missingExtensions[@]} -ne 0 ]; then
+    echo "PHP extensions missing: ${missingExtensions[*]}. Exiting." | log 1
+    exit 1
+fi
+
+echo "Setting PHP options for Joomla" | log
+# memory_limit is left to tweaks/php-fpm-autoconfig, which sets it in php.ini
+# from the server's RAM on the first boot.
+cat << EOF > /etc/php/${phpVersion}/fpm/conf.d/99-joomla.ini
+; Added by CWM installer (apps/$(basename $0))
+upload_max_filesize = 128M
+post_max_size = 128M
+max_execution_time = 300
+; Joomla recommends output buffering off
+output_buffering = Off
+EOF
+
+# tweaks/extras/php-fpm-autoconfig runs from /etc/rc.local on the first boot and
+# tunes php-fpm to the server's RAM. It needs two things to work with PHP 8.5 on
+# Ubuntu 26.04:
+#   - It reads the current setting with awk '/memory_limit/' and feeds the result
+#     to sed. The PHP 8.5 php.ini has a second matching line, "max_memory_limit = -1",
+#     which breaks that sed, so memory_limit is never set. -1 is PHP's built-in
+#     default, so removing the line changes nothing else.
+#   - It finds the service with "systemctl | grep fpm". rc-local.service starts in
+#     parallel with php-fpm, and a unit that is still starting is listed with a
+#     leading "●", which the script then tries to restart instead of php-fpm.
+#     Ordering rc-local after php-fpm avoids that.
+echo "Preparing php-fpm for the first-boot autoconfig" | log
+sed -i '/^max_memory_limit *=/d' /etc/php/${phpVersion}/fpm/php.ini
+mkdir -p /etc/systemd/system/rc-local.service.d
+cat << EOF > /etc/systemd/system/rc-local.service.d/after-php-fpm.conf
+[Unit]
+After=php${phpVersion}-fpm.service
+EOF
+systemctl daemon-reload
+
+systemctl enable php${phpVersion}-fpm
+systemctl restart php${phpVersion}-fpm
+waitOrStop 0 "Restarting php-fpm service failed"
+if [ ! -S "$phpFpmSocket" ]; then
+    echo "php-fpm socket $phpFpmSocket not found. Exiting." | log 1
+    exit 1
+fi
+
+descriptionAppend "PHP config files location: /etc/php/"
+descriptionAppend "PHP-FPM config files location: /etc/php/${phpVersion}/fpm/"
+descriptionAppend " "
+
+tag php.success
+tag php-fpm.success
+
+############################## Mail ##############################
+
+# Joomla sends its mail (password resets, notifications) through PHP mail(),
+# which hands the message to the local sendmail daemon. sendmail is installed
+# here rather than through services/sendmail-latest-osrepo, because on Ubuntu
+# 26.04 the package needs two things that script does not do:
+#   - The package leaves sendmail.service disabled, so the daemon is not
+#     started at boot. mail() then still reports success, but the message only
+#     waits in the queue ("Deferred: Connection refused").
+#   - sendmail-base recommends postfix-mta-sts-resolver, a helper for Postfix
+#     that sendmail does not use. Its service fails on every start (Python
+#     error "There is no current event loop") and leaves the system in the
+#     "degraded" state after each boot.
+echo "Installing sendmail" | log
+installPackage sendmail
+waitOrStop 0 "Failed apt install: sendmail"
+
+echo "Enabling sendmail at boot" | log
+systemctl enable sendmail
+waitOrStop 0 "Failed to enable sendmail"
+
+if systemctl cat postfix-mta-sts-resolver.service >/dev/null 2>&1; then
+    echo "Disabling postfix-mta-sts-resolver, which sendmail does not use" | log
+    systemctl disable --now postfix-mta-sts-resolver.service
+    systemctl reset-failed postfix-mta-sts-resolver.service 2>/dev/null
+fi
+
+tag sendmail.success
+tag maild.success
+
+############################## Joomla ##############################
+
+if [ -f "$appPath/configuration.php" ]; then
+    echo "$appPath/configuration.php already exists: Joomla is already installed here. Exiting." | log 1
+    exit 1
+fi
+
+echo "Downloading Joomla ${joomlaVersion} from the official source" | log
+mkdir -p $rootDir/temp
+cd $rootDir/temp
+rm -f joomla.tgz
+curlDownload "https://downloads.joomla.org/cms/joomla${joomlaVersion%%.*}/${joomlaVersion//./-}/Joomla_${joomlaVersion//./-}-Stable-Full_Package.tar.gz?format=gz" joomla.tgz
+
+downloadedSha256=$(sha256sum joomla.tgz | cut -d' ' -f1)
+if [ "$downloadedSha256" != "$joomlaSha256" ]; then
+    echo "Checksum of the Joomla ${joomlaVersion} package is '${downloadedSha256}', expected '${joomlaSha256}'. Exiting." | log 1
+    exit 1
+fi
+
+echo "Extracting Joomla to ${appPath}/" | log
+mkdir -p $appPath
+tar -xzf joomla.tgz -C $appPath/
+waitOrStop 0 "Failed to extract application archive"
+rm -f joomla.tgz
+cd $rootDir
+
+installedVersion=$(php -r 'define("_JEXEC", 1); require $argv[1]; echo (new Joomla\CMS\Version())->getShortVersion();' "$appPath/libraries/src/Version.php")
+if [ "$installedVersion" != "$joomlaVersion" ]; then
+    echo "Expected Joomla ${joomlaVersion} in $appPath but found '${installedVersion}'. Exiting." | log 1
+    exit 1
+fi
+
+rm -f $appPath/index.nginx-debian.html
+# Joomla updates itself and installs extensions from its Admin UI, so the
+# files belong to the php-fpm user.
+chown -R www-data:www-data $appPath
+
+echo "Creating Joomla Database" | log
+mysql --defaults-file=/root/.my.cnf -h localhost <<EOF
+CREATE DATABASE IF NOT EXISTS ${dbName} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER IF NOT EXISTS '${dbUser}'@'localhost' IDENTIFIED WITH caching_sha2_password BY '${sqlPassword}';
+GRANT ALL PRIVILEGES ON ${dbName}.* TO '${dbUser}'@'localhost';
+FLUSH PRIVILEGES;
+EOF
+waitOrStop 0 "Failed to create Joomla database"
+
+# The Joomla installer refuses an admin password shorter than 12 characters,
+# and the server password is not guaranteed to be that long. The installer gets
+# a random password, and user:reset-password, which has no such rule, then sets
+# the real one.
+installPassword=$(head -c 512 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 24)
+if [ ${#installPassword} -ne 24 ]; then
+    echo "Failed to generate the temporary Joomla admin password. Exiting." | log 1
+    exit 1
+fi
+
+echo "Installing Joomla ${joomlaVersion} with its command line installer" | log
+# Runs as www-data so that configuration.php and the cache files it writes
+# belong to the php-fpm user. It deletes the installation folder when done.
+runuser -u www-data -- php $appPath/installation/joomla.php install --no-interaction \
+    --site-name="${siteName}" \
+    --admin-user="Super User" \
+    --admin-username="${adminUser}" \
+    --admin-password="${installPassword}" \
+    --admin-email="${adminEmail}" \
+    --db-type=mysqli \
+    --db-host=localhost \
+    --db-user="${dbUser}" \
+    --db-pass="${ADMINPASSWORD}" \
+    --db-name="${dbName}" \
+    --db-prefix="${dbPrefix}" \
+    --db-encryption=0 \
+    --public-folder="" < /dev/null 2>&1 | log
+waitOrStop 0 "The Joomla command line installer failed"
+
+if [ ! -f "$appPath/configuration.php" ] || [ -d "$appPath/installation" ]; then
+    echo "Joomla installer did not finish: configuration.php missing or installation folder still present. Exiting." | log 1
+    exit 1
+fi
+
+echo "Setting the Joomla admin password" | log
+runuser -u www-data -- php $appPath/cli/joomla.php user:reset-password --no-interaction \
+    --username="${adminUser}" --password="${ADMINPASSWORD}" < /dev/null 2>&1 | log
+waitOrStop 0 "Failed to set the Joomla admin password"
+
+# Without this check a reset that did not take effect would leave the admin
+# account on the random password, which nobody knows.
+storedHash=$(mysql --defaults-file=/root/.my.cnf -h localhost -N -B -e "SELECT password FROM ${dbName}.${dbPrefix}users WHERE username='${adminUser}'")
+php -r 'exit(password_verify(getenv("ADMINPASSWORD"), $argv[1]) ? 0 : 1);' "$storedHash"
+waitOrStop 0 "The Joomla admin password was not set"
+
+echo "Setting nginx config" | log
+rm -f /etc/nginx/sites-enabled/default
+cat << EOF > /etc/nginx/sites-available/joomla
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+    return 301 https://\$host\$request_uri;
+}
+
+server {
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    server_name ${CWM_DOMAIN};
+
+    ssl_certificate ${LE_DIR}/fullchain.pem;
+    ssl_certificate_key ${LE_DIR}/privkey.pem;
+
+    # keep in line with upload_max_filesize / post_max_size in 99-joomla.ini
+    client_max_body_size 128M;
+    client_body_buffer_size 128k;
+
+    root $appPath;
+    index index.php index.html;
+
+    add_header X-Content-Type-Options nosniff;
+
+    # Support Clean (aka Search Engine Friendly) URLs
+    location / {
+        try_files \$uri \$uri/ /index.php?\$args;
+    }
+
+    # Joomla Web Services API
+    location /api/ {
+        try_files \$uri \$uri/ /api/index.php?\$args;
+    }
+
+    # deny running scripts inside writable directories
+    location ~* /(images|cache|media|logs|tmp)/.*\.(php|pl|py|jsp|asp|sh|cgi)\$ {
+        return 403;
+    }
+
+    location ~ \.php\$ {
+        include snippets/fastcgi-php.conf;
+        fastcgi_pass unix:${phpFpmSocket};
+    }
+
+    # caching of files
+    location ~* \.(ico|pdf|flv)\$ {
+        expires 1y;
+    }
+
+    location ~* \.(js|css|png|jpg|jpeg|gif|swf|xml|txt)\$ {
+        expires 14d;
+    }
+}
+EOF
+ln -sf /etc/nginx/sites-available/joomla /etc/nginx/sites-enabled/joomla
+nginx -t
+waitOrStop 0 "nginx config test failed"
+
+# nginx was stopped by nginx-letsencrypt-cert (certbot standalone mode)
+systemctl enable nginx
+systemctl restart nginx
+waitOrStop 0 "Failed to restart nginx"
+
+echo "Verifying Joomla through nginx" | log
+for i in $(seq 1 15); do
+    curl -kfsS -o /dev/null -H "Host: ${CWM_DOMAIN}" https://127.0.0.1/ 2>/dev/null && break
+    sleep 2
+done
+sitePage=$(curl -kfsS -H "Host: ${CWM_DOMAIN}" https://127.0.0.1/)
+waitOrStop 0 "The Joomla site is not reachable through nginx on https"
+if ! grep -q 'name="generator" content="Joomla!' <<< "$sitePage"; then
+    echo "https://${CWM_DOMAIN}/ did not return a Joomla page. Exiting." | log 1
+    exit 1
+fi
+adminPage=$(curl -kfsS -H "Host: ${CWM_DOMAIN}" https://127.0.0.1/administrator/)
+waitOrStop 0 "The Joomla Admin UI is not reachable through nginx on https"
+if ! grep -q 'name="username"' <<< "$adminPage"; then
+    echo "https://${CWM_DOMAIN}/administrator/ did not return the Joomla login page. Exiting." | log 1
+    exit 1
+fi
+
+if [ -e "$tempSwapFile" ]; then
+    echo "Removing the temporary swap file" | log
+    swapoff "$tempSwapFile" 2>/dev/null
+    rm -f "$tempSwapFile"
+fi
+
+echo "Adding descriptions" | log
+descriptionAppend "Joomla version: ${joomlaVersion}"
+descriptionAppend "Joomla Web UI: https://${CWM_DOMAIN}/"
+descriptionAppend "Joomla Admin Web UI: https://${CWM_DOMAIN}/administrator"
+descriptionAppend "Joomla Username: ${adminUser}"
+descriptionAppend "Joomla Password: ${ADMINPASSWORD}"
+descriptionAppend "Joomla root directory: ${appPath}"
+descriptionAppend "Joomla config file: ${appPath}/configuration.php"
+descriptionAppend "Joomla database (MySQL): ${dbName}, user: ${dbUser}, password: ${ADMINPASSWORD}"
+descriptionAppend " "
+
+tagScript success
+
+exit 0
