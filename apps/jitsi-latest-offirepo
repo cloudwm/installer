@@ -18,10 +18,16 @@ echo "Downloading Jitsi and adding key" | log
 apt update | log
 installPackage apt-transport-https
 waitOrStop 0 "Failed to install apt-transport-https"
-echo 'deb https://download.jitsi.org stable/' | tee /etc/apt/sources.list.d/jitsi-stable.list
+# apt-key no longer exists on Ubuntu 26.04 (apt 3.x): the key was never imported,
+# apt rejected the Jitsi repo with NO_PUBKEY and jitsi-meet was not installable.
+# Keep the key in a keyring file referenced by signed-by instead (apt >= 1.4
+# reads an ASCII-armored key when the file is named .asc, so this also works on
+# the older releases).
+mkdir -p /etc/apt/keyrings
 curlDownload https://download.jitsi.org/jitsi-key.gpg.key
 waitOrStop 0 "File not downloaded from official source"
-apt-key add jitsi-key.gpg.key
+install -m 0644 jitsi-key.gpg.key /etc/apt/keyrings/jitsi-key.asc
+echo 'deb [signed-by=/etc/apt/keyrings/jitsi-key.asc] https://download.jitsi.org stable/' | tee /etc/apt/sources.list.d/jitsi-stable.list
 
 # Prosody official repo. jitsi-meet-prosody depends on prosody >= 0.12, but
 # Ubuntu 22.04's universe only ships 0.11. Without this repo the dependency is
