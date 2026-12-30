@@ -11,12 +11,15 @@ checkTagExist nginx.success
 rootDir=$(rootDir)
 
 echo "Adding Grafana GPG key" | log
-curlDownload https://packages.grafana.com/gpg.key
+# apt-key was removed in Ubuntu 26 (apt 3.x), so the key goes in a keyring referenced by signed-by
+install -m 0755 -d /etc/apt/keyrings
+curlDownload https://packages.grafana.com/gpg.key /etc/apt/keyrings/grafana.asc
 waitOrStop 0 "Key not downloaded from official source"
-apt-key add gpg.key
+chmod a+r /etc/apt/keyrings/grafana.asc
 
 echo "Adding official Grafana repository" | log
-add-apt-repository "deb https://packages.grafana.com/oss/deb stable main"
+echo "deb [signed-by=/etc/apt/keyrings/grafana.asc] https://packages.grafana.com/oss/deb stable main" \
+  > /etc/apt/sources.list.d/grafana.list
 apt update
 
 echo "Installing Grafana from apt" | log
