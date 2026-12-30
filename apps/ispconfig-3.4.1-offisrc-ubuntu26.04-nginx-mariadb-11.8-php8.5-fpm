@@ -1,0 +1,414 @@
+#!/bin/bash
+
+if [ -f "include/startup.sh" ]; then
+    . include/startup.sh
+elif [ -f "../include/startup.sh" ]; then
+    . ../include/startup.sh
+fi
+
+# ISPConfig 3 hosting control panel, for Ubuntu 26.04 only.
+#
+# Everything but ISPConfig comes from the OS repository: nginx 1.28,
+# MariaDB 11.8, PHP-FPM 8.5, Postfix, Dovecot 2.4, Rspamd, ClamAV, BIND 9.20
+# and Pure-FTPd. The package set follows ISPConfig's own auto-installer for
+# Ubuntu 26.04. ISPConfig is the pinned release tarball from ispconfig.org,
+# set up by its installer in autoinstall mode.
+#
+# ISPConfig requests the certificate of the server hostname itself (certbot,
+# webroot) and renews it with a hook that reloads the panel, Postfix, Dovecot
+# and Pure-FTPd, which all use it. Without a certificate from Let's Encrypt
+# the installer creates a self-signed one.
+
+ispconfigVersion=3.4.1
+ispconfigUrl="https://www.ispconfig.org/downloads/ISPConfig-${ispconfigVersion}.tar.gz"
+ispconfigSha256=063bcf01e1dd7f607ecfc686a65ce1bb340b7a1e822401483c67e518429b09d1
+ispconfigDir=/usr/local/ispconfig
+phpVersion=8.5
+panelPort=8080
+# Same range as tweaks/ubuntu-ufw-allowispconfig opens in the firewall.
+ftpPassivePorts="40110 40210"
+
+rootDir=$(rootDir)
+installLog="${CWM_LOGDIR:-/root}/ispconfig-install.log"
+
+function fail() {
+    echo "$1" | log 1
+    exit 1
+}
+
+function aptInstall() {
+    local try
+    for try in 1 2 3; do
+        apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@" 2>&1 | log
+        if [ "${PIPESTATUS[0]}" -eq 0 ]; then
+            return 0
+        fi
+        echo "apt-get install failed (attempt ${try} of 3)" | log
+        sleep 15
+    done
+    return 1
+}
+
+. /etc/os-release
+if [ "${ID}" != "ubuntu" ] || [ "${VERSION_ID}" != "26.04" ]; then
+    fail "This script supports Ubuntu 26.04 only, found ${PRETTY_NAME}"
+fi
+if [ -z "${CWM_DOMAIN}" ]; then
+    fail "CWM_DOMAIN is not set, ISPConfig needs the server hostname"
+fi
+if [ -z "${ADMINPASSWORD}" ]; then
+    fail "ADMINPASSWORD is not set"
+fi
+
+echo "Installing ISPConfig ${ispconfigVersion} with nginx, MariaDB and PHP-FPM ${phpVersion}" | log
+
+export DEBIAN_FRONTEND=noninteractive
+
+# On a freshly booted machine unattended-upgrades can hold the dpkg lock.
+echo "Waiting for apt/dpkg locks to be released" | log
+for i in $(seq 1 60); do
+    if ! fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1; then
+        break
+    fi
+    sleep 5
+done
+
+apt-get update 2>&1 | log
+
+# net-tools: the ISPConfig installer and monitor call netstat.
+# rsyslog: ISPConfig reads /var/log/mail.log for the mail statistics.
+echo "Installing base packages" | log
+aptInstall ca-certificates curl openssl sudo cron rsyslog rsync net-tools patch binutils zip unzip bzip2 xz-utils \
+    || fail "Failed to install the base packages"
+
+############################## MariaDB ##############################
+
+echo "Installing MariaDB" | log
+aptInstall mariadb-server mariadb-client || fail "Failed to install MariaDB"
+# ISPConfig calls the client programs by their mysql* names.
+if ! command -v mysql >/dev/null 2>&1 || ! command -v mysqldump >/dev/null 2>&1; then
+    aptInstall mariadb-client-compat mariadb-server-compat || fail "Failed to install the MariaDB mysql* command names"
+fi
+command -v mysql >/dev/null 2>&1 || fail "The mysql command is missing, ISPConfig would not detect the database server"
+
+# ISPConfig's SQL needs a non-strict sql_mode. The server listens on all
+# addresses so that remote access can be granted per database in the panel;
+# port 3306 stays closed in the firewall until the administrator opens it.
+cat > /etc/mysql/mariadb.conf.d/99-ispconfig.cnf << 'EOF'
+[mysqld]
+bind-address = *
+sql_mode = NO_ENGINE_SUBSTITUTION
+EOF
+
+systemctl enable mariadb
+systemctl restart mariadb
+waitOrStop 0 "Failed to restart MariaDB"
+for i in $(seq 1 30); do
+    mariadb-admin --protocol=socket -uroot ping >/dev/null 2>&1 && break
+    sleep 2
+done
+
+echo "Setting the MariaDB root password" | log
+sqlPassword=${ADMINPASSWORD//\\/\\\\}
+sqlPassword=${sqlPassword//\'/\\\'}
+# root keeps the login over the unix socket, so "mariadb" works in a root shell.
+mariadb --protocol=socket -uroot << EOF 2>&1 | log
+DROP USER IF EXISTS ''@'localhost';
+DROP DATABASE IF EXISTS test;
+ALTER USER 'root'@'localhost' IDENTIFIED VIA mysql_native_password USING PASSWORD('${sqlPassword}') OR unix_socket;
+FLUSH PRIVILEGES;
+EOF
+waitOrStop 0 "Failed to set the MariaDB root password"
+# Checked as another system user: for root itself the socket login would
+# succeed with any password.
+MYSQL_PWD="${ADMINPASSWORD}" setpriv --reuid nobody --regid nogroup --clear-groups \
+    mariadb --protocol=socket -uroot -e "SELECT 1" >/dev/null 2>&1
+waitOrStop 0 "The MariaDB root password does not work"
+
+############################## Mail ##############################
+
+echo "Installing Postfix, Dovecot, Rspamd and ClamAV" | log
+debconf-set-selections << EOF
+postfix postfix/mailname string ${CWM_DOMAIN}
+postfix postfix/main_mailer_type select Internet Site
+EOF
+aptInstall postfix postfix-mysql getmail6 rkhunter \
+    dovecot-imapd dovecot-pop3d dovecot-mysql dovecot-sieve dovecot-managesieved dovecot-lmtpd \
+    rspamd redis-server clamav clamav-daemon postgrey \
+    || fail "Failed to install the mail packages"
+
+# Ports 587 and 465 for mail clients, both with authentication only.
+if grep -qE '^#submission[[:space:]]+inet' /etc/postfix/master.cf; then
+    echo "Enabling the submission and submissions services of Postfix" | log
+    backupFile /etc/postfix/master.cf
+    awk '
+        /^#(submission|submissions)[ \t]+inet/ {
+            sub(/^#/, "")
+            print
+            print "  -o syslog_name=postfix/" $1
+            if ($1 == "submission") print "  -o smtpd_tls_security_level=encrypt"
+            else print "  -o smtpd_tls_wrappermode=yes"
+            print "  -o smtpd_sasl_auth_enable=yes"
+            print "  -o smtpd_client_restrictions=permit_sasl_authenticated,reject"
+            next
+        }
+        { print }
+    ' /etc/postfix/master.cf > /etc/postfix/master.cf.ispconfig && cat /etc/postfix/master.cf.ispconfig > /etc/postfix/master.cf
+    rm -f /etc/postfix/master.cf.ispconfig
+fi
+grep -qE '^submission[[:space:]]+inet' /etc/postfix/master.cf && grep -qE '^submissions[[:space:]]+inet' /etc/postfix/master.cf
+waitOrStop 0 "The submission services are not enabled in /etc/postfix/master.cf"
+systemctl restart postfix
+
+cat > /etc/rkhunter.conf.local << 'EOF'
+MAIL-ON-WARNING=root
+ALLOW_SSH_ROOT_USER=unset
+SCRIPTWHITELIST=/usr/bin/lwp-request
+EOF
+
+# Rspamd is started again after ISPConfig has written its configuration.
+systemctl stop rspamd
+mkdir -p /etc/rspamd/local.d
+cat > /etc/rspamd/local.d/history_redis.conf << 'EOF'
+nrows = 2500;
+compress = true;
+subject_privacy = true;
+EOF
+
+# clamav-daemon does not start without signatures. The download depends on
+# the ClamAV mirrors, so a failure here is reported but does not stop the
+# installation: clamav-freshclam keeps trying in the background.
+echo "Downloading the ClamAV signatures" | log
+systemctl stop clamav-freshclam
+for i in 1 2 3; do
+    freshclam 2>&1 | log
+    ls /var/lib/clamav/daily.c[lv]d >/dev/null 2>&1 && ls /var/lib/clamav/main.c[lv]d >/dev/null 2>&1 && break
+    sleep 20
+done
+systemctl enable clamav-freshclam clamav-daemon
+systemctl start clamav-freshclam
+systemctl restart clamav-daemon
+
+############################## DNS ##############################
+
+echo "Installing BIND" | log
+aptInstall bind9 bind9-dnsutils || fail "Failed to install BIND"
+
+############################## Web ##############################
+
+echo "Installing nginx and PHP ${phpVersion}" | log
+aptInstall nginx-full fcgiwrap || fail "Failed to install nginx"
+# The php${phpVersion} metapackage is left out on purpose, it can pull in Apache.
+aptInstall php${phpVersion}-fpm php${phpVersion}-cgi php${phpVersion}-cli php${phpVersion}-common \
+    php${phpVersion}-mysql php${phpVersion}-gd php${phpVersion}-curl php${phpVersion}-intl php${phpVersion}-pspell \
+    php${phpVersion}-sqlite3 php${phpVersion}-tidy php${phpVersion}-xsl php${phpVersion}-xml php${phpVersion}-zip \
+    php${phpVersion}-mbstring php${phpVersion}-soap php${phpVersion}-bcmath php${phpVersion}-bz2 \
+    php-pear php-memcache php-imagick php-apcu imagemagick memcached \
+    || fail "Failed to install PHP ${phpVersion}"
+if dpkg-query -W -f='${Status}' apache2 2>/dev/null | grep -q "install ok installed"; then
+    fail "apache2 was installed as a dependency, ISPConfig must be configured for nginx only"
+fi
+
+systemTimezone=$(timedatectl show -p Timezone --value 2>/dev/null)
+if [ -n "${systemTimezone}" ]; then
+    echo "Setting the PHP timezone to ${systemTimezone}" | log
+    for phpIni in /etc/php/${phpVersion}/fpm/php.ini /etc/php/${phpVersion}/cgi/php.ini /etc/php/${phpVersion}/cli/php.ini; do
+        [ -f "${phpIni}" ] && sed -i "s|^;\?[[:space:]]*date\.timezone[[:space:]]*=.*|date.timezone = ${systemTimezone}|" "${phpIni}"
+    done
+fi
+systemctl enable php${phpVersion}-fpm nginx
+systemctl restart php${phpVersion}-fpm
+waitOrStop 0 "Failed to restart php${phpVersion}-fpm"
+systemctl restart nginx
+waitOrStop 0 "Failed to restart nginx"
+
+# ISPConfig uses certbot for the server certificate and for the websites.
+echo "Installing certbot" | log
+aptInstall certbot || fail "Failed to install certbot"
+
+############################## FTP, statistics, jails ##############################
+
+echo "Installing Pure-FTPd, AWStats, GoAccess and Jailkit" | log
+debconf-set-selections << EOF
+pure-ftpd-common pure-ftpd/standalone-or-inetd select standalone
+pure-ftpd-common pure-ftpd/virtualchroot boolean true
+EOF
+aptInstall pure-ftpd-common pure-ftpd-mysql awstats goaccess jailkit haveged geoip-database libtimedate-perl \
+    || fail "Failed to install Pure-FTPd, the statistics packages or Jailkit"
+
+# TLS is offered with the ISPConfig server certificate, which the ISPConfig
+# installer links to /etc/ssl/private/pure-ftpd.pem. Pure-FTPd is restarted
+# by that installer, not here, because it does not start before the link exists.
+echo 1 > /etc/pure-ftpd/conf/TLS
+echo "${ftpPassivePorts}" > /etc/pure-ftpd/conf/PassivePortRange
+
+# ISPConfig builds the statistics itself, the cron job of the package is not used.
+if [ -f /etc/cron.d/awstats ]; then
+    sed -i 's|^\([^#]\)|#\1|' /etc/cron.d/awstats
+fi
+
+############################## ISPConfig ##############################
+
+ufwWasActive=0
+if ufw status 2>/dev/null | grep -q "^Status: active"; then
+    ufwWasActive=1
+fi
+
+if [ -f "${ispconfigDir}/server/lib/config.inc.php" ]; then
+    echo "ISPConfig is already installed in ${ispconfigDir}, skipping its installer" | log
+else
+    echo "Downloading ISPConfig ${ispconfigVersion}" | log
+    cd ${rootDir}/temp
+    rm -rf ispconfig3_install ispconfig-${ispconfigVersion}.tar.gz
+    curlDownload ${ispconfigUrl} ispconfig-${ispconfigVersion}.tar.gz
+    echo "${ispconfigSha256}  ispconfig-${ispconfigVersion}.tar.gz" | sha256sum -c - 2>&1 | log
+    waitOrStop 0 "The checksum of ISPConfig-${ispconfigVersion}.tar.gz does not match"
+    tar xfz ispconfig-${ispconfigVersion}.tar.gz
+    [ -f ${rootDir}/temp/ispconfig3_install/install/install.php ] || fail "install.php is missing in the ISPConfig archive"
+
+    # The passwords are read from the environment, so no secret is written to
+    # this file and no character of a password needs escaping.
+    echo "Generating the autoinstall configuration" | log
+    autoinstallFile=${rootDir}/temp/ispconfig-autoinstall.conf.php
+    cat > ${autoinstallFile} << 'EOF'
+<?php
+$autoinstall['language'] = 'en';
+$autoinstall['install_mode'] = 'standard';
+$autoinstall['hostname'] = getenv('ISPC_HOSTNAME');
+$autoinstall['mysql_hostname'] = 'localhost';
+$autoinstall['mysql_port'] = '3306';
+$autoinstall['mysql_root_user'] = 'root';
+$autoinstall['mysql_root_password'] = getenv('ISPC_DB_ROOT_PASSWORD');
+$autoinstall['mysql_database'] = 'dbispconfig';
+$autoinstall['mysql_charset'] = 'utf8mb4';
+$autoinstall['http_server'] = 'nginx';
+$autoinstall['ispconfig_port'] = getenv('ISPC_PANEL_PORT');
+$autoinstall['ispconfig_use_ssl'] = 'y';
+$autoinstall['ispconfig_admin_password'] = getenv('ISPC_ADMIN_PASSWORD');
+$autoinstall['create_ssl_server_certs'] = 'y';
+$autoinstall['ignore_hostname_dns'] = 'n';
+$autoinstall['ispconfig_postfix_ssl_symlink'] = 'y';
+$autoinstall['ispconfig_pureftpd_ssl_symlink'] = 'y';
+$autoinstall['bind_views_without_public_ip'] = 'n';
+// Used only for the self-signed certificate, when Let's Encrypt gave none.
+$autoinstall['ssl_cert_country'] = 'IL';
+$autoinstall['ssl_cert_state'] = 'Self-Signed';
+$autoinstall['ssl_cert_locality'] = 'Self-Signed';
+$autoinstall['ssl_cert_organisation'] = 'Self-Signed';
+$autoinstall['ssl_cert_organisation_unit'] = 'IT';
+$autoinstall['ssl_cert_common_name'] = $autoinstall['hostname'];
+$autoinstall['ssl_cert_email'] = 'hostmaster@'.$autoinstall['hostname'];
+EOF
+
+    echo "Running the ISPConfig installer, its output is in ${installLog}" | log
+    cd ${rootDir}/temp/ispconfig3_install/install
+    ISPC_HOSTNAME="${CWM_DOMAIN}" ISPC_DB_ROOT_PASSWORD="${ADMINPASSWORD}" ISPC_ADMIN_PASSWORD="${ADMINPASSWORD}" ISPC_PANEL_PORT="${panelPort}" \
+        timeout 3600 php -q install.php --autoinstall=${autoinstallFile} < /dev/null > ${installLog} 2>&1
+    installExitCode=$?
+    cd ${rootDir}
+    grep -E "^(Configuring|Installing|Checking|Using|Issuing|Discovered|Server|No public|Detect|Restarting|Installation|\[ERROR\]|ERROR|WARNING)" ${installLog} | log
+    if [ ${installExitCode} -ne 0 ]; then
+        tail -n 30 ${installLog} | log
+        fail "The ISPConfig installer failed with exit code ${installExitCode}, see ${installLog}"
+    fi
+    rm -rf ${rootDir}/temp/ispconfig3_install ${rootDir}/temp/ispconfig-${ispconfigVersion}.tar.gz ${autoinstallFile}
+fi
+
+if [ ! -f "${ispconfigDir}/server/lib/config.inc.php" ] || [ ! -f "${ispconfigDir}/interface/lib/config.inc.php" ]; then
+    fail "ISPConfig is not installed in ${ispconfigDir}, see ${installLog}"
+fi
+installedVersion=$(grep -oE "define\('ISPC_APP_VERSION', *'[^']+'" ${ispconfigDir}/server/lib/config.inc.php | cut -d"'" -f4)
+if [ "${installedVersion}" != "${ispconfigVersion}" ]; then
+    fail "Expected ISPConfig ${ispconfigVersion} but found '${installedVersion}' in ${ispconfigDir}"
+fi
+echo "ISPConfig ${installedVersion} is installed" | log
+
+# The ISPConfig installer replaces /etc/ufw/ufw.conf by one with ENABLED=no,
+# which would leave the firewall off after the next boot.
+if [ "${ufwWasActive}" = "1" ]; then
+    echo "Keeping the firewall enabled at boot" | log
+    ufw --force enable | log
+fi
+
+############################## HTTP on port 80 ##############################
+
+# ISPConfig's own vhost for port 80 (acme.vhost) answers 403 to everything but
+# Let's Encrypt validation requests, and an ISPConfig update writes it again.
+# This vhost takes its place: validation requests are served from the same
+# folder, so the renewal of the server certificate keeps working, and all
+# other requests that belong to no website are sent to the panel.
+echo "Writing the nginx vhost for port 80" | log
+cat > /etc/nginx/sites-available/ispconfig-http.vhost << EOF
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name ${CWM_DOMAIN} _;
+
+    location ^~ /.well-known/acme-challenge/ {
+        access_log off;
+        log_not_found off;
+        auth_basic off;
+        root ${ispconfigDir}/interface/acme/;
+        try_files \$uri \$uri/ =404;
+    }
+
+    location / {
+        return 301 https://\$host:${panelPort}\$request_uri;
+    }
+}
+EOF
+ln -sf /etc/nginx/sites-available/ispconfig-http.vhost /etc/nginx/sites-enabled/000-ispconfig-http.vhost
+rm -f /etc/nginx/sites-enabled/999-acme.vhost /etc/nginx/sites-enabled/default
+
+nginx -t 2>&1 | log
+waitOrStop 0 "nginx configuration test failed"
+
+############################## Services ##############################
+
+echo "Starting the services" | log
+systemctl restart php${phpVersion}-fpm
+systemctl restart nginx
+systemctl enable rspamd redis-server
+systemctl restart rspamd
+systemctl is-active --quiet pure-ftpd-mysql || systemctl restart pure-ftpd-mysql
+systemctl is-active --quiet clamav-daemon || systemctl restart clamav-daemon
+sleep 5
+
+failedServices=""
+for service in mariadb postfix dovecot rspamd redis-server named nginx php${phpVersion}-fpm pure-ftpd-mysql cron; do
+    if ! systemctl is-active --quiet ${service}; then
+        failedServices="${failedServices} ${service}"
+    fi
+done
+if [ -n "${failedServices}" ]; then
+    fail "Services not running after the ISPConfig installation:${failedServices}"
+fi
+if ! systemctl is-active --quiet clamav-daemon; then
+    echo "clamav-daemon is not running yet (no signatures?), mail is not scanned for viruses until it runs" | log
+fi
+
+panelStatus=000
+for i in $(seq 1 12); do
+    panelStatus=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 "https://127.0.0.1:${panelPort}/login/")
+    [ "${panelStatus}" = "200" ] && break
+    sleep 5
+done
+if [ "${panelStatus}" != "200" ]; then
+    fail "The ISPConfig login page answers with HTTP ${panelStatus} on port ${panelPort}"
+fi
+echo "The ISPConfig login page answers on port ${panelPort}" | log
+
+echo "Adding descriptions" | log
+descriptionAppend "ISPConfig ${ispconfigVersion}"
+descriptionAppend "ISPConfig Admin Web Interface: https://${CWM_DOMAIN}:${panelPort}/"
+descriptionAppend "ISPConfig Admin Username: admin"
+descriptionAppend "ISPConfig Admin Password: ${ADMINPASSWORD}"
+descriptionAppend " "
+descriptionAppend "MariaDB Username: root"
+descriptionAppend "MariaDB Password: ${ADMINPASSWORD}"
+descriptionAppend "ISPConfig installer log: ${installLog}"
+descriptionAppend " "
+
+tagScript success
+
+exit 0
