@@ -39,8 +39,8 @@ adminUser=admin
 siteName="Joomla"
 LE_DIR="/etc/letsencrypt/live/${CWM_DOMAIN}"
 phpFpmSocket=/run/php/php${phpVersion}-fpm.sock
-# Only this script uses this file, so finding it means an earlier run left it.
-tempSwapFile=/swapfile-joomla-install
+swapFile=/swapfile
+swapSizeMb=2048
 rootDir=$(rootDir)
 
 . /etc/os-release
@@ -69,18 +69,24 @@ sqlPassword=${sqlPassword//\'/\\\'}
 
 export DEBIAN_FRONTEND=noninteractive
 
-# tweaks/ubuntu-sysctl-swap creates no swap on Ubuntu 26.04, and the MySQL
-# install does not fit in RAM on the smallest servers. The file is removed
-# again at the end of this script.
+# tweaks/ubuntu-sysctl-swap creates a permanent /swapfile on Ubuntu 22.04 and
+# 24.04 but nothing on 26.04. A 1G server needs one, during the install and
+# afterwards: MySQL alone takes about 500M. Without swap the kernel kills
+# mysqld while the steps after this script install their packages, and those
+# steps take half an hour. The swap file is therefore created here, and it
+# stays. It is 2G (the tweak uses 1G) because that is the size this install
+# was seen to work with on a 1G server.
 swapTotal=$(free -m | awk '/Swap:/ {print $2}')
 if [ "${swapTotal:-0}" -lt 500 ]; then
-    echo "Enabling temporary 2G swap file" | log
-    if [ ! -e "$tempSwapFile" ]; then
-        fallocate -l 2G "$tempSwapFile" && chmod 600 "$tempSwapFile" && mkswap "$tempSwapFile"
+    echo "Creating ${swapSizeMb}M swap file ${swapFile}" | log
+    if [ ! -e "$swapFile" ]; then
+        fallocate -l ${swapSizeMb}M "$swapFile" && chmod 600 "$swapFile" && mkswap "$swapFile"
     fi
-    swapon "$tempSwapFile"
-    if [ $? -ne 0 ]; then
-        echo "Could not enable the temporary swap file, continuing without it" | log
+    swapon "$swapFile"
+    if [ $? -eq 0 ]; then
+        grep -qE "^${swapFile}[[:space:]]" /etc/fstab || echo "${swapFile} none swap sw 0 0" >> /etc/fstab
+    else
+        echo "Could not enable the swap file, continuing without it" | log
     fi
 fi
 
@@ -497,12 +503,6 @@ waitOrStop 0 "The Joomla Admin UI is not reachable through nginx on https"
 if ! grep -q 'name="username"' <<< "$adminPage"; then
     echo "https://${CWM_DOMAIN}/administrator/ did not return the Joomla login page. Exiting." | log 1
     exit 1
-fi
-
-if [ -e "$tempSwapFile" ]; then
-    echo "Removing the temporary swap file" | log
-    swapoff "$tempSwapFile" 2>/dev/null
-    rm -f "$tempSwapFile"
 fi
 
 echo "Adding descriptions" | log
