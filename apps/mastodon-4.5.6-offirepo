@@ -1,6 +1,7 @@
 #!/bin/bash
-# Mastodon v4.5.6 PROPERLY FIXED installer (Feb 2026)
-# Fixed: Yarn install without broken pipe, encryption keys, Vite manifest
+# Mastodon v4.5.6 installer (Docker Compose + Nginx)
+# Runs the official images, which already contain the gems and the precompiled
+# assets. Nothing is built on the host: no Ruby, Node or Yarn is installed.
 
 if [ -f "include/startup.sh" ]; then
     . include/startup.sh
@@ -10,87 +11,11 @@ fi
 rootDir=$(rootDir)
 
 MASTODON_VERSION="v4.5.6"
-# Ruby version pinned by Mastodon v4.5.6 (.ruby-version). Ruby 3.2.2 built with GCC 15 (Ubuntu 26) cannot compile gems that use an older C standard (blurhash).
-RUBY_VERSION="3.4.7"
 echo "Installing Mastodon ${MASTODON_VERSION} (Docker Compose + Nginx + Let's Encrypt)" | log
 export DEBIAN_FRONTEND="noninteractive"
 
 apt-get update
-apt-get install -y curl ca-certificates gnupg lsb-release openssl jq ufw git build-essential autoconf bison libssl-dev libyaml-dev libreadline-dev zlib1g-dev libncurses5-dev libffi-dev libgdbm-dev libjemalloc-dev libxml2-dev libxslt1-dev libpq-dev imagemagick libimage-exiftool-perl libidn11-dev libvips42 libvips-dev pkg-config tree
-
-RBENV_ROOT="/root/.rbenv"
-
-if [ ! -d "$RBENV_ROOT" ]; then
-    echo "Installing rbenv + ruby-build to $RBENV_ROOT" | log
-    git clone https://github.com/rbenv/rbenv.git "$RBENV_ROOT"
-    git clone https://github.com/rbenv/ruby-build.git "$RBENV_ROOT/plugins/ruby-build"
-    
-    if ! grep -q "rbenv init" /root/.bashrc 2>/dev/null; then
-        cat >> /root/.bashrc <<'RBENV_EOF'
-export PATH="/root/.rbenv/bin:$PATH"
-eval "$(rbenv init - bash)"
-RBENV_EOF
-    fi
-    
-    source /root/.bashrc 2>/dev/null || true
-fi
-
-export PATH="/root/.rbenv/bin:/root/.rbenv/shims:$PATH"
-export RBENV_ROOT="/root/.rbenv"
-
-if [ -x "/root/.rbenv/bin/rbenv" ]; then
-    eval "$(/root/.rbenv/bin/rbenv init - bash)"
-else
-    echo "ERROR: rbenv binary not found at /root/.rbenv/bin/rbenv" | log
-    echo "HOME variable is: $HOME" | log
-    ls -la /root/.rbenv/bin/ 2>&1 | log
-    exit 1
-fi
-
-if ! command -v rbenv >/dev/null 2>&1; then
-    echo "ERROR: rbenv command not found after initialization" | log
-    echo "PATH: $PATH" | log
-    echo "RBENV_ROOT: $RBENV_ROOT" | log
-    exit 1
-fi
-
-echo "rbenv initialized successfully: $(which rbenv)" | log
-
-if ! rbenv versions 2>/dev/null | grep -q "${RUBY_VERSION}"; then
-    echo "Installing Ruby ${RUBY_VERSION} (this may take 5-10 minutes)..." | log
-    
-    RUBY_CONFIGURE_OPTS="--disable-install-doc" rbenv install "${RUBY_VERSION}" -s 2>&1 | tee /tmp/ruby_install.log
-    
-    if [ ${PIPESTATUS[0]} -ne 0 ]; then
-        echo "ERROR: Ruby installation failed" | log
-        echo "Last 30 lines of install log:" | log
-        tail -30 /tmp/ruby_install.log | log
-        cat /tmp/ruby_install.log > /var/log/ruby-install-error.log
-        waitOrStop 1 "Ruby installation failed - full log saved to /var/log/ruby-install-error.log"
-    fi
-    
-    rm -f /tmp/ruby_install.log
-    echo "Ruby ${RUBY_VERSION} installed successfully" | log
-else
-    echo "Ruby ${RUBY_VERSION} already installed" | log
-fi
-
-rbenv global "${RUBY_VERSION}"
-rbenv rehash
-
-gem install bundler -v 2.5.23
-
-if ! command -v node >/dev/null 2>&1; then
-    echo "Installing Node.js 20" | log
-    curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
-    apt-get install -y nodejs
-fi
-
-echo "Enabling corepack..." | log
-export COREPACK_ENABLE_AUTO_PIN=0
-export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
-corepack enable || true
-corepack prepare yarn@stable --activate || true
+apt-get install -y curl ca-certificates gnupg lsb-release openssl jq ufw
 
 echo "Installing Docker" | log
 curl -fsSL https://get.docker.com -o get-docker.sh
@@ -113,17 +38,7 @@ sleep 5
 
 APP_DIR="/opt/mastodon"
 mkdir -p "$APP_DIR"
-git clone https://github.com/mastodon/mastodon.git "$APP_DIR"
 cd "$APP_DIR" || waitOrStop 1 "Cannot cd to $APP_DIR"
-
-rbenv local "${RUBY_VERSION}"
-rbenv shell "${RUBY_VERSION}"
-ruby -v || waitOrStop 1 "Ruby ${RUBY_VERSION} not active"
-
-git fetch --tags --force
-git reset --hard HEAD
-git clean -fd
-git checkout "${MASTODON_VERSION}" --force || waitOrStop 1 "Git checkout ${MASTODON_VERSION} failed"
 
 SECRET_KEY_BASE=$(openssl rand -hex 64)
 OTP_SECRET=$(openssl rand -hex 64)
@@ -233,9 +148,6 @@ services:
         condition: service_healthy
     volumes:
       - ./public/system:/mastodon/public/system
-      - ./public/vite:/mastodon/public/vite
-      - ./public/assets:/mastodon/public/assets
-      - ./public/packs:/mastodon/public/packs
 
   streaming:
     image: ghcr.io/mastodon/mastodon-streaming:VERSION_PLACEHOLDER
@@ -259,9 +171,6 @@ services:
         condition: service_healthy
     volumes:
       - ./public/system:/mastodon/public/system
-      - ./public/vite:/mastodon/public/vite
-      - ./public/assets:/mastodon/public/assets
-      - ./public/packs:/mastodon/public/packs
 
   sidekiq:
     image: ghcr.io/mastodon/mastodon:VERSION_PLACEHOLDER
@@ -278,11 +187,8 @@ services:
       - internal_network
     volumes:
       - ./public/system:/mastodon/public/system
-      - ./public/vite:/mastodon/public/vite
-      - ./public/assets:/mastodon/public/assets
-      - ./public/packs:/mastodon/public/packs
     healthcheck:
-      test: ["CMD-SHELL", "bundle exec sidekiqmon processes | grep -q '[0-9]' || exit 1"]
+      test: ['CMD-SHELL', "ps aux | grep '[s]idekiq\ 8' || false"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -296,61 +202,13 @@ EOF
 sed -i "s/VERSION_PLACEHOLDER/${MASTODON_VERSION}/g" docker-compose.yml
 sed -i "s/DB_PASS_PLACEHOLDER/${DB_PASS}/g" docker-compose.yml
 
-mkdir -p public/system public/vite public/assets public/packs postgres14 redis
+mkdir -p public/system postgres14 redis
 chown -R 991:991 public
 
 docker pull postgres:14-alpine
 docker pull redis:7-alpine
 docker pull ghcr.io/mastodon/mastodon:${MASTODON_VERSION}
 docker pull ghcr.io/mastodon/mastodon-streaming:${MASTODON_VERSION}
-
-echo "Installing gems" | log
-bundle config set --local without 'development test'
-bundle install --jobs 4 --retry 3 || waitOrStop 1 "bundle install failed"
-
-echo "Installing frontend dependencies" | log
-export COREPACK_ENABLE_AUTO_PIN=0
-export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
-
-yarn set version stable 2>&1 | grep -v "Corepack is about to download" || true
-
-yarn install --immutable || waitOrStop 1 "yarn install failed"
-
-rm -rf public/assets public/packs public/vite tmp/cache
-mkdir -p public/assets public/packs public/vite
-
-echo "Building Vite assets (this creates the manifest)" | log
-export RAILS_ENV=production
-export NODE_ENV=production
-
-bundle exec vite build || waitOrStop 1 "vite build failed"
-
-echo "Checking Vite manifest..." | log
-find public/vite -name "*.json" -type f | head -5
-ls -la public/vite/ 2>/dev/null || echo "public/vite is empty"
-
-echo "Precompiling Rails assets" | log
-bundle exec rails assets:precompile || waitOrStop 1 "assets:precompile failed"
-
-if [ -d "app/javascript/images" ]; then
-    mkdir -p public/vite/assets
-    cp -r app/javascript/images public/vite/assets/ 2>/dev/null || true
-    echo "Copied images to public/vite/assets/images/" | log
-fi
-
-if [ -d "public/vite" ]; then
-    find public/vite -type f \( -name "*.png" -o -name "*.jpg" -o -name "*.svg" \) | while read img; do
-        if [[ ! "$img" =~ "assets/images" ]]; then
-            mkdir -p public/vite/assets/images
-            cp "$img" public/vite/assets/images/ 2>/dev/null || true
-        fi
-    done
-fi
-
-chown -R 991:991 public/
-
-echo "Final public directory structure:" | log
-tree -L 2 public/ 2>/dev/null || ls -la public/
 
 docker-compose up -d db redis
 
