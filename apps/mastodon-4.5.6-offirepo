@@ -10,6 +10,8 @@ fi
 rootDir=$(rootDir)
 
 MASTODON_VERSION="v4.5.6"
+# Ruby version pinned by Mastodon v4.5.6 (.ruby-version). Ruby 3.2.2 built with GCC 15 (Ubuntu 26) cannot compile gems that use an older C standard (blurhash).
+RUBY_VERSION="3.4.7"
 echo "Installing Mastodon ${MASTODON_VERSION} (Docker Compose + Nginx + Let's Encrypt)" | log
 export DEBIAN_FRONTEND="noninteractive"
 
@@ -54,10 +56,10 @@ fi
 
 echo "rbenv initialized successfully: $(which rbenv)" | log
 
-if ! rbenv versions 2>/dev/null | grep -q 3.2.2; then
-    echo "Installing Ruby 3.2.2 (this may take 5-10 minutes)..." | log
+if ! rbenv versions 2>/dev/null | grep -q "${RUBY_VERSION}"; then
+    echo "Installing Ruby ${RUBY_VERSION} (this may take 5-10 minutes)..." | log
     
-    RUBY_CONFIGURE_OPTS="--disable-install-doc" rbenv install 3.2.2 -s 2>&1 | tee /tmp/ruby_install.log
+    RUBY_CONFIGURE_OPTS="--disable-install-doc" rbenv install "${RUBY_VERSION}" -s 2>&1 | tee /tmp/ruby_install.log
     
     if [ ${PIPESTATUS[0]} -ne 0 ]; then
         echo "ERROR: Ruby installation failed" | log
@@ -68,12 +70,12 @@ if ! rbenv versions 2>/dev/null | grep -q 3.2.2; then
     fi
     
     rm -f /tmp/ruby_install.log
-    echo "Ruby 3.2.2 installed successfully" | log
+    echo "Ruby ${RUBY_VERSION} installed successfully" | log
 else
-    echo "Ruby 3.2.2 already installed" | log
+    echo "Ruby ${RUBY_VERSION} already installed" | log
 fi
 
-rbenv global 3.2.2
+rbenv global "${RUBY_VERSION}"
 rbenv rehash
 
 gem install bundler -v 2.5.23
@@ -114,9 +116,9 @@ mkdir -p "$APP_DIR"
 git clone https://github.com/mastodon/mastodon.git "$APP_DIR"
 cd "$APP_DIR" || waitOrStop 1 "Cannot cd to $APP_DIR"
 
-rbenv local 3.2.2
-rbenv shell 3.2.2
-ruby -v || waitOrStop 1 "Ruby 3.2.2 not active"
+rbenv local "${RUBY_VERSION}"
+rbenv shell "${RUBY_VERSION}"
+ruby -v || waitOrStop 1 "Ruby ${RUBY_VERSION} not active"
 
 git fetch --tags --force
 git reset --hard HEAD

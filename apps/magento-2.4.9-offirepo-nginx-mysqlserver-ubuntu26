@@ -1,0 +1,657 @@
+#!/bin/bash
+
+if [ -f "include/startup.sh" ]; then
+    . include/startup.sh
+elif [ -f "../include/startup.sh" ]; then
+    . ../include/startup.sh
+fi
+
+# Magento Open Source on Ubuntu 26.04 with nginx, MySQL, PHP-FPM and OpenSearch.
+#
+# Requirements follow
+# https://experienceleague.adobe.com/en/docs/commerce-operations/installation-guide/system-requirements
+# (Magento 2.4.9: PHP 8.5, MySQL 8.4, OpenSearch 3, Composer 2.10).
+#
+# Compared to apps/magento-2.4.6-offirepo-nginx-mysqlserver:
+#   - OpenSearch 3 replaces Elasticsearch 7. Magento 2.4.9 no longer supports
+#     Elasticsearch 7, and OpenSearch brings its own Java, so no JDK package.
+#   - nginx, MySQL, PHP-FPM and sendmail are installed here, from the Ubuntu
+#     26.04 repository, rather than through the shared services/ scripts,
+#     because those do not work on 26.04:
+#       - services/nginx-latest-offirepo adds ppa:nginx/stable, which publishes
+#         nothing for 26.04 and leaves a broken apt source behind.
+#       - services/mysqlserver-8.0-osrepo switches root to mysql_native_password,
+#         which MySQL 8.4 (the 26.04 version) has disabled by default.
+#       - services/phpfpm-8.1-osrepo needs PHP 8.1, which is not available for 26.04.
+#       - services/sendmail-latest-osrepo leaves the daemon disabled at boot.
+#   - nginx serves Magento from its pub/ folder, as Magento's own
+#     nginx.conf.sample expects, instead of from a copy of index.php in the
+#     Magento root.
+
+magentoVersion=2.4.9
+nginxVersion=1.28
+mysqlVersion=8.4
+phpVersion=8.5
+opensearchVersion=3.10.1
+composerVersion=2.10.3
+# sha256 of composer.phar, as published on
+# https://getcomposer.org/download/${composerVersion}/composer.phar.sha256sum
+composerSha256=7a2d379d5b8ffdaa028580ef26494c36d2feef4b178d3dd1473a4dbc5e17c8d6
+
+appPath=/var/www/html
+dbName=magentodb
+dbUser=magentouser
+adminUser=admin
+LE_DIR="/etc/letsencrypt/live/${CWM_DOMAIN}"
+phpFpmSocket=/run/php/php${phpVersion}-fpm.sock
+opensearchHost=127.0.0.1
+opensearchPort=9200
+swapFile=/swapfile
+swapSizeMb=2048
+rootDir=$(rootDir)
+
+. /etc/os-release
+if [ "${VERSION_ID}" != "26.04" ]; then
+    echo "This script is meant for Ubuntu 26.04, found '${VERSION_ID}'" | log 1
+    exit 1
+fi
+
+if [ -z "${ADMINPASSWORD}" ] && [ -r /root/guest.conf ]; then
+    ADMINPASSWORD="$(grep -E '^password=' /root/guest.conf | cut -d'=' -f2-)"
+fi
+if [ -z "${ADMINPASSWORD}" ]; then
+    echo "ADMINPASSWORD is not set, cannot set the MySQL and Magento passwords" | log 1
+    exit 1
+fi
+if [ -z "${CWM_DOMAIN}" ]; then
+    echo "CWM_DOMAIN is not set, cannot configure the nginx virtual host" | log 1
+    exit 1
+fi
+# Magento refuses an admin password that is shorter than 7 characters or that
+# does not hold both letters and digits. Stop here, before the long
+# install, rather than at setup:install.
+if [ ${#ADMINPASSWORD} -lt 7 ] || [[ ! "${ADMINPASSWORD}" =~ [A-Za-z] ]] || [[ ! "${ADMINPASSWORD}" =~ [0-9] ]]; then
+    echo "The server password cannot be used as the Magento admin password: Magento needs at least 7 characters with both letters and digits" | log 1
+    exit 1
+fi
+adminEmail="${ADMINEMAIL:-admin@${CWM_DOMAIN}}"
+
+# Escape the password for use inside a single-quoted SQL string.
+sqlPassword=${ADMINPASSWORD//\\/\\\\}
+sqlPassword=${sqlPassword//\'/\\\'}
+
+timeZone=$(timedatectl show -p Timezone --value 2>/dev/null)
+timeZone=${timeZone:-UTC}
+
+export DEBIAN_FRONTEND=noninteractive
+
+# Runs a command as the php-fpm user, from the Magento folder. Composer and
+# bin/magento write caches and generated code; run as root they would leave
+# files php-fpm cannot write.
+function asWebUser() {
+    (cd $appPath && runuser -u www-data -- env HOME=$appPath/var COMPOSER_HOME=$appPath/var/composer_home "$@" < /dev/null)
+}
+
+# tweaks/ubuntu-sysctl-swap creates a permanent /swapfile on Ubuntu 22.04 and
+# 24.04 but nothing on 26.04. MySQL, OpenSearch and PHP together need more
+# than the memory of a small server, during the install and afterwards, so the
+# swap file is created here, and it stays.
+swapTotal=$(free -m | awk '/Swap:/ {print $2}')
+if [ "${swapTotal:-0}" -lt 500 ]; then
+    echo "Creating ${swapSizeMb}M swap file ${swapFile}" | log
+    if [ ! -e "$swapFile" ]; then
+        fallocate -l ${swapSizeMb}M "$swapFile" && chmod 600 "$swapFile" && mkswap "$swapFile"
+    fi
+    swapon "$swapFile"
+    if [ $? -eq 0 ]; then
+        grep -qE "^${swapFile}[[:space:]]" /etc/fstab || echo "${swapFile} none swap sw 0 0" >> /etc/fstab
+    else
+        echo "Could not enable the swap file, continuing without it" | log
+    fi
+fi
+
+# On a freshly booted machine unattended-upgrades can hold the dpkg lock.
+echo "Waiting for apt/dpkg locks to be released" | log
+for i in $(seq 1 60); do
+    if ! fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1; then
+        break
+    fi
+    sleep 5
+done
+apt-get update
+waitOrStop 0 "Failed to update the apt package lists"
+
+############################## rc.local ##############################
+
+# The Ubuntu 26.04 image has no /etc/rc.local. tweaks/php-fpm-autoconfig,
+# tweaks/mysql-server-autoconfig and tweaks/cwm-description-autoconfig, which
+# run later in this contrib, append their first-boot scripts to it. A file they
+# create themselves has no shebang and is not executable, so systemd's
+# rc-local.service never runs it.
+if [ ! -f /etc/rc.local ] && [ ! -f /etc/rc.local.bck ]; then
+    echo "Creating /etc/rc.local" | log
+    printf '#!/bin/bash\n' > /etc/rc.local
+    chmod 755 /etc/rc.local
+fi
+
+############################## nginx ##############################
+
+# nginx itself is installed by tweaks/nginx-letsencrypt-cert; this is a no-op
+# then, and installs it when this script is run without that tweak.
+echo "Installing nginx from the OS repository" | log
+installPackage nginx curl gnupg
+waitOrStop 0 "Failed apt install: nginx curl gnupg"
+checkPackageInstalled nginx curl gnupg
+
+installedVersion=$(nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+' | head -1)
+if [ "$installedVersion" != "$nginxVersion" ]; then
+    echo "Expected nginx ${nginxVersion} from the OS repository but found '${installedVersion}'. This script is meant for Ubuntu 26.04." | log 1
+    exit 1
+fi
+
+if [[ ! -f "${LE_DIR}/fullchain.pem" || ! -f "${LE_DIR}/privkey.pem" ]]; then
+    echo "Expected certs from the nginx-letsencrypt-cert tweak not found at ${LE_DIR}/. Exiting." | log 1
+    exit 1
+fi
+
+tag nginx.success
+tag httpd.success
+
+############################## MySQL ##############################
+
+echo "Installing mysql-server from the OS repository" | log
+installPackage mysql-server
+waitOrStop 0 "Failed apt install: mysql-server"
+
+installedVersion=$(mysqld --version | grep -oE '[0-9]+\.[0-9]+' | head -1)
+if [ "$installedVersion" != "$mysqlVersion" ]; then
+    echo "Expected MySQL ${mysqlVersion} from the OS repository but found '${installedVersion}'. This script is meant for Ubuntu 26.04." | log 1
+    exit 1
+fi
+
+systemctl enable mysql.service
+systemctl start mysql.service
+waitOrStop 0 "Failed to start mysql service"
+
+echo "Waiting for MySQL to accept connections" | log
+for i in $(seq 1 30); do
+    mysqladmin --no-defaults -u root ping >/dev/null 2>&1 && break
+    sleep 2
+done
+
+echo "Set ~/.my.cnf root password for quick cli work" | log
+if [ ! -f /root/.my.cnf ]; then
+    cat << EOF > /root/.my.cnf
+[client]
+user=root
+password="${ADMINPASSWORD}"
+EOF
+fi
+chmod 600 /root/.my.cnf
+
+# The 8.4 package asks no debconf password questions: on the first run root
+# logs in through auth_socket. On a rerun root already has the password, so
+# fall back to ~/.my.cnf.
+rootLogin=(--no-defaults -u root)
+if ! mysql "${rootLogin[@]}" -e "SELECT 1" >/dev/null 2>&1; then
+    rootLogin=(--defaults-file=/root/.my.cnf -h localhost)
+fi
+
+echo "Setting MySQL root password and removing the test database" | log
+# mysql_native_password is disabled in MySQL 8.4, so use caching_sha2_password.
+mysql "${rootLogin[@]}" <<EOF
+ALTER USER 'root'@'localhost' IDENTIFIED WITH caching_sha2_password BY '${sqlPassword}';
+DROP DATABASE IF EXISTS test;
+FLUSH PRIVILEGES;
+EOF
+waitOrStop 0 "Failed to set the MySQL root password"
+
+echo "Setting some defaults to mysqld-installer.cnf" | log
+if [ ! -f /etc/mysql/mysql.conf.d/mysqld-installer.cnf ]; then
+
+# log_bin_trust_function_creators: MySQL 8.4 writes a binary log by default,
+# and Magento's database user then may not create the triggers its indexers
+# use ("You do not have the SUPER privilege and binary logging is enabled").
+cat << EOF > /etc/mysql/mysql.conf.d/mysqld-installer.cnf
+[mysqld]
+skip-name-resolve=1
+max_allowed_packet=256M
+log_bin_trust_function_creators=1
+EOF
+
+fi
+
+echo "Restarting mysql.service" | log
+systemctl restart mysql.service
+waitOrStop 0 "Restart mysql service failed"
+
+echo "Verifying MySQL root login with ~/.my.cnf" | log
+for i in $(seq 1 30); do
+    mysql --defaults-file=/root/.my.cnf -h localhost -e "SELECT VERSION();" >/dev/null 2>&1 && break
+    sleep 2
+done
+mysql --defaults-file=/root/.my.cnf -h localhost -e "SELECT VERSION();" | log
+waitOrStop 0 "MySQL root login with ~/.my.cnf failed"
+
+descriptionAppend "mySQL Server Address: ${CWM_SERVERIP}"
+descriptionAppend "mySQL Server Username: root"
+descriptionAppend "mySQL Server Password: ${ADMINPASSWORD}"
+descriptionAppend " "
+descriptionAppend "mySQL Server config global files location: /etc/mysql/"
+descriptionAppend "mySQL Server config user-specific file: ~/.my.cnf"
+descriptionAppend " "
+
+tag mysqld.success
+
+############################## PHP-FPM ##############################
+
+echo "Installing php${phpVersion}-fpm from the OS repository" | log
+installPackage php${phpVersion}-fpm
+waitOrStop 0 "Failed apt install: php${phpVersion}-fpm"
+
+echo "Installing php${phpVersion} modules" | log
+# No php-json or php-opcache package: both are built into PHP 8.5.
+phpPackages=(
+    php${phpVersion}-cli
+    php${phpVersion}-common
+    php${phpVersion}-mysql
+    php${phpVersion}-xml
+    php${phpVersion}-mbstring
+    php${phpVersion}-gd
+    php${phpVersion}-curl
+    php${phpVersion}-zip
+    php${phpVersion}-intl
+    php${phpVersion}-bcmath
+    php${phpVersion}-soap
+    unzip
+)
+installPackage "${phpPackages[@]}"
+waitOrStop 0 "Failed apt install: ${phpPackages[*]}"
+# installPackage reports only the last package, so check all of them.
+checkPackageInstalled "${phpPackages[@]}"
+
+echo "Checking the PHP extensions Magento requires" | log
+missingExtensions=()
+for extension in bcmath ctype curl dom fileinfo filter ftp gd hash iconv intl json libxml mbstring openssl pcre pdo_mysql simplexml soap sockets sodium tokenizer xmlwriter xsl zip zlib "Zend OPcache"; do
+    php -m | grep -qix "$extension" || missingExtensions+=("$extension")
+done
+if [ ${#missingExtensions[@]} -ne 0 ]; then
+    echo "PHP extensions missing: ${missingExtensions[*]}. Exiting." | log 1
+    exit 1
+fi
+
+echo "Setting PHP options for Magento" | log
+# memory_limit is left alone: Magento's nginx config sets it per request
+# (756M), and tweaks/php-fpm-autoconfig sets it in php.ini on the first boot.
+# The other values are the ones Magento's installation guide asks for.
+cat << EOF > /etc/php/${phpVersion}/fpm/conf.d/99-magento.ini
+; Added by CWM installer (apps/$(basename $0))
+upload_max_filesize = 64M
+post_max_size = 64M
+max_execution_time = 1800
+realpath_cache_size = 10M
+realpath_cache_ttl = 7200
+opcache.memory_consumption = 256
+opcache.max_accelerated_files = 60000
+opcache.save_comments = 1
+EOF
+
+# tweaks/extras/php-fpm-autoconfig runs from /etc/rc.local on the first boot and
+# tunes php-fpm to the server's RAM. It needs two things to work with PHP 8.5 on
+# Ubuntu 26.04:
+#   - It reads the current setting with awk '/memory_limit/' and feeds the result
+#     to sed. The PHP 8.5 php.ini has a second matching line, "max_memory_limit = -1",
+#     which breaks that sed, so memory_limit is never set. -1 is PHP's built-in
+#     default, so removing the line changes nothing else.
+#   - It finds the service with "systemctl | grep fpm". rc-local.service starts in
+#     parallel with php-fpm, and a unit that is still starting is listed with a
+#     leading "●", which the script then tries to restart instead of php-fpm.
+#     Ordering rc-local after php-fpm avoids that.
+echo "Preparing php-fpm for the first-boot autoconfig" | log
+sed -i '/^max_memory_limit *=/d' /etc/php/${phpVersion}/fpm/php.ini
+mkdir -p /etc/systemd/system/rc-local.service.d
+cat << EOF > /etc/systemd/system/rc-local.service.d/after-php-fpm.conf
+[Unit]
+After=php${phpVersion}-fpm.service
+EOF
+systemctl daemon-reload
+
+systemctl enable php${phpVersion}-fpm
+systemctl restart php${phpVersion}-fpm
+waitOrStop 0 "Restarting php-fpm service failed"
+if [ ! -S "$phpFpmSocket" ]; then
+    echo "php-fpm socket $phpFpmSocket not found. Exiting." | log 1
+    exit 1
+fi
+
+descriptionAppend "PHP config files location: /etc/php/"
+descriptionAppend "PHP-FPM config files location: /etc/php/${phpVersion}/fpm/"
+descriptionAppend " "
+
+tag php.success
+tag php-fpm.success
+
+############################## Mail ##############################
+
+# Magento sends its mail (order confirmations, password resets) through the
+# local sendmail daemon. sendmail is installed here rather than through
+# services/sendmail-latest-osrepo, because on Ubuntu 26.04 the package needs
+# two things that script does not do:
+#   - The package leaves sendmail.service disabled, so the daemon is not
+#     started at boot. Sending then still reports success, but the message only
+#     waits in the queue ("Deferred: Connection refused").
+#   - sendmail-base recommends postfix-mta-sts-resolver, a helper for Postfix
+#     that sendmail does not use. Its service fails on every start (Python
+#     error "There is no current event loop") and leaves the system in the
+#     "degraded" state after each boot.
+echo "Installing sendmail" | log
+installPackage sendmail
+waitOrStop 0 "Failed apt install: sendmail"
+
+echo "Enabling sendmail at boot" | log
+systemctl enable sendmail
+waitOrStop 0 "Failed to enable sendmail"
+
+if systemctl cat postfix-mta-sts-resolver.service >/dev/null 2>&1; then
+    echo "Disabling postfix-mta-sts-resolver, which sendmail does not use" | log
+    systemctl disable --now postfix-mta-sts-resolver.service
+    systemctl reset-failed postfix-mta-sts-resolver.service 2>/dev/null
+fi
+
+tag sendmail.success
+tag maild.success
+
+############################## Composer ##############################
+
+# Composer comes from getcomposer.org rather than from the OS repository: the
+# Ubuntu 26.04 package is 2.9, and Magento 2.4.9 is supported with 2.10.
+echo "Installing Composer ${composerVersion}" | log
+mkdir -p $rootDir/temp
+cd $rootDir/temp
+rm -f composer.phar
+curlDownload https://getcomposer.org/download/${composerVersion}/composer.phar composer.phar
+downloadedSha256=$(sha256sum composer.phar | cut -d' ' -f1)
+if [ "$downloadedSha256" != "$composerSha256" ]; then
+    echo "Checksum of composer.phar ${composerVersion} is '${downloadedSha256}', expected '${composerSha256}'. Exiting." | log 1
+    exit 1
+fi
+install -m 755 composer.phar /usr/local/bin/composer
+rm -f composer.phar
+cd $rootDir
+
+installedVersion=$(composer --no-interaction --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+if [ "$installedVersion" != "$composerVersion" ]; then
+    echo "Expected Composer ${composerVersion} but found '${installedVersion}'. Exiting." | log 1
+    exit 1
+fi
+
+############################## OpenSearch ##############################
+
+echo "Adding the OpenSearch ${opensearchVersion%%.*}.x repository" | log
+cd $rootDir/temp
+rm -f opensearch-release.pgp
+curlDownload https://artifacts.opensearch.org/publickeys/opensearch-release.pgp opensearch-release.pgp
+gpg --dearmor --batch --yes -o /usr/share/keyrings/opensearch-release-keyring.gpg opensearch-release.pgp
+waitOrStop 0 "Failed to import the OpenSearch repository key"
+rm -f opensearch-release.pgp
+cd $rootDir
+echo "deb [signed-by=/usr/share/keyrings/opensearch-release-keyring.gpg] https://artifacts.opensearch.org/releases/bundle/opensearch/${opensearchVersion%%.*}.x/apt stable main" > /etc/apt/sources.list.d/opensearch-${opensearchVersion%%.*}.x.list
+apt-get update
+waitOrStop 0 "Failed to update the apt package lists after adding the OpenSearch repository"
+
+echo "Installing OpenSearch ${opensearchVersion} (a 1 GB download)" | log
+# The package wants an admin password for the demo setup of its security
+# plugin and installs nothing useful without one. The plugin is switched off
+# below, so the password is never used and is not kept.
+export OPENSEARCH_INITIAL_ADMIN_PASSWORD="Os-$(head -c 512 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 24)-9z"
+installPackage opensearch=${opensearchVersion}
+waitOrStop 0 "Failed apt install: opensearch=${opensearchVersion}"
+unset OPENSEARCH_INITIAL_ADMIN_PASSWORD
+
+installedVersion=$(dpkg-query -W -f='${Version}' opensearch 2>/dev/null)
+if [ "$installedVersion" != "$opensearchVersion" ]; then
+    echo "Expected OpenSearch ${opensearchVersion} but found '${installedVersion}'. Exiting." | log 1
+    exit 1
+fi
+
+echo "Configuring OpenSearch for Magento" | log
+# One node that listens on the loopback address only, like the Elasticsearch
+# of the older Magento contribs. The security plugin (TLS and users) is off:
+# only local processes can reach the port, and Magento connects without a login.
+if ! grep -q "CWM installer" /etc/opensearch/opensearch.yml; then
+    cat << EOF >> /etc/opensearch/opensearch.yml
+
+######## Added by CWM installer (apps/$(basename $0)) ########
+network.host: ${opensearchHost}
+http.port: ${opensearchPort}
+discovery.type: single-node
+plugins.security.disabled: true
+EOF
+fi
+
+# OpenSearch takes a 1G Java heap by default, plus about as much again outside
+# the heap. On a small server that leaves nothing for MySQL and PHP.
+totalRamMb=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
+if [ "$totalRamMb" -lt 3500 ]; then
+    opensearchHeap=512m
+else
+    opensearchHeap=1g
+fi
+mkdir -p /etc/opensearch/jvm.options.d
+cat << EOF > /etc/opensearch/jvm.options.d/cwm-heap.options
+-Xms${opensearchHeap}
+-Xmx${opensearchHeap}
+EOF
+
+systemctl daemon-reload
+systemctl enable opensearch.service
+systemctl restart opensearch.service
+waitOrStop 0 "Failed to start the opensearch service"
+
+echo "Waiting for OpenSearch to answer on ${opensearchHost}:${opensearchPort}" | log
+for i in $(seq 1 90); do
+    curl -fsS -o /dev/null "http://${opensearchHost}:${opensearchPort}/_cluster/health" 2>/dev/null && break
+    sleep 2
+done
+runningVersion=$(curl -fsS "http://${opensearchHost}:${opensearchPort}/" | grep -oE '"number" *: *"[^"]+"' | cut -d'"' -f4)
+if [ "$runningVersion" != "$opensearchVersion" ]; then
+    echo "OpenSearch ${opensearchVersion} does not answer on http://${opensearchHost}:${opensearchPort}/ (got version '${runningVersion}'). Exiting." | log 1
+    exit 1
+fi
+
+descriptionAppend "OpenSearch address (local only): http://${opensearchHost}:${opensearchPort}"
+descriptionAppend "OpenSearch config files location: /etc/opensearch/"
+descriptionAppend " "
+
+tag opensearch.success
+
+############################## Magento ##############################
+
+if [ -f "$appPath/app/etc/env.php" ]; then
+    echo "$appPath/app/etc/env.php already exists: Magento is already installed here. Exiting." | log 1
+    exit 1
+fi
+
+echo "Creating Magento Database" | log
+mysql --defaults-file=/root/.my.cnf -h localhost <<EOF
+CREATE DATABASE IF NOT EXISTS ${dbName} CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+CREATE USER IF NOT EXISTS '${dbUser}'@'localhost' IDENTIFIED WITH caching_sha2_password BY '${sqlPassword}';
+GRANT ALL PRIVILEGES ON ${dbName}.* TO '${dbUser}'@'localhost';
+FLUSH PRIVILEGES;
+EOF
+waitOrStop 0 "Failed to create Magento database"
+
+echo "Downloading Magento ${magentoVersion} from github repo" | log
+cd $rootDir/temp
+rm -f magento.tar.gz
+curlDownload https://codeload.github.com/magento/magento2/tar.gz/refs/tags/${magentoVersion} magento.tar.gz
+
+echo "Extracting Magento to ${appPath}" | log
+mkdir -p $appPath
+tar -xzf magento.tar.gz -C $appPath/ --strip 1
+waitOrStop 0 "Failed to extract application archive"
+rm -f magento.tar.gz
+cd $rootDir
+
+installedVersion=$(php -r '$c = json_decode(file_get_contents($argv[1]), true); echo $c["version"] ?? "";' "$appPath/composer.json")
+if [ "$installedVersion" != "$magentoVersion" ]; then
+    echo "Expected Magento ${magentoVersion} in $appPath but found '${installedVersion}'. Exiting." | log 1
+    exit 1
+fi
+
+rm -f $appPath/index.nginx-debian.html
+# Magento writes generated code, caches and media, and updates itself, so the
+# files belong to the php-fpm user.
+chown -R www-data:www-data $appPath
+
+echo "Installing Composer dependencies for Magento" | log
+# --no-dev leaves out the test and code-style tools the repository also lists.
+asWebUser composer install --no-dev --no-interaction --no-progress 2>&1 | log
+waitOrStop 0 "Failed to install composer dependencies"
+
+echo "Setting permissions for Magento" | log
+cd $appPath
+find var generated vendor pub/static pub/media app/etc -type f -exec chmod g+w {} +
+find var generated vendor pub/static pub/media app/etc -type d -exec chmod g+ws {} +
+chown -R www-data:www-data .
+chmod u+x bin/magento
+cd $rootDir
+
+echo "Installing Magento ${magentoVersion}" | log
+asWebUser php bin/magento setup:install --no-interaction \
+    --base-url="https://${CWM_DOMAIN}/" \
+    --base-url-secure="https://${CWM_DOMAIN}/" \
+    --use-secure=1 \
+    --use-secure-admin=1 \
+    --use-rewrites=1 \
+    --db-host=localhost \
+    --db-name="${dbName}" \
+    --db-user="${dbUser}" \
+    --db-password="${ADMINPASSWORD}" \
+    --admin-firstname=admin \
+    --admin-lastname=admin \
+    --admin-email="${adminEmail}" \
+    --admin-user="${adminUser}" \
+    --admin-password="${ADMINPASSWORD}" \
+    --language=en_US \
+    --currency=USD \
+    --timezone="${timeZone}" \
+    --search-engine=opensearch \
+    --opensearch-host="${opensearchHost}" \
+    --opensearch-port="${opensearchPort}" \
+    --opensearch-index-prefix=magento2 \
+    --opensearch-timeout=15 2>&1 | log
+waitOrStop 0 "Magento setup:install failed"
+
+if [ ! -f "$appPath/app/etc/env.php" ]; then
+    echo "Magento installer did not finish: $appPath/app/etc/env.php is missing. Exiting." | log 1
+    exit 1
+fi
+
+# Magento gives the Admin UI a random path (admin_xxxxxx).
+adminUri=$(asWebUser php bin/magento info:adminuri | grep -oE '/[A-Za-z0-9_]+' | head -1)
+if [ -z "$adminUri" ]; then
+    echo "Could not read the Magento Admin URI. Exiting." | log 1
+    exit 1
+fi
+
+echo "Deploying Magento static content" | log
+# Without this the first visitor waits while every css and js file is built.
+asWebUser php bin/magento setup:static-content:deploy -f --no-interaction 2>&1 | log
+waitOrStop 0 "Magento static content deploy failed"
+
+echo "Reindexing and Cleaning Cache" | log
+asWebUser php bin/magento indexer:reindex 2>&1 | log
+waitOrStop 0 "Reindex actions failed"
+asWebUser php bin/magento cache:flush 2>&1 | log
+waitOrStop 0 "Cleanup actions failed"
+
+echo "Installing the Magento cron jobs" | log
+# Since Magento 2.4.8 a new store has its indexers on "Update by Schedule":
+# without Magento's cron jobs a product saved in the Admin UI never reaches the
+# storefront or the search. The older Magento contribs, whose indexers updated
+# on save, did not need this. The jobs go into the crontab of www-data.
+installPackage cron
+waitOrStop 0 "Failed apt install: cron"
+asWebUser php bin/magento cron:install --force 2>&1 | log
+waitOrStop 0 "Failed to install the Magento cron jobs"
+if ! crontab -u www-data -l 2>/dev/null | grep -q "cron:run"; then
+    echo "The Magento cron jobs are not in the crontab of www-data. Exiting." | log 1
+    exit 1
+fi
+
+echo "Setting nginx config" | log
+# The locations come from the nginx.conf.sample of this Magento version. A
+# copy is used, so that a later Magento update cannot change the nginx config
+# behind the administrator's back.
+cp $appPath/nginx.conf.sample /etc/nginx/snippets/magento.conf
+rm -f /etc/nginx/sites-enabled/default
+cat << EOF > /etc/nginx/sites-available/magento
+upstream fastcgi_backend {
+    server unix:${phpFpmSocket};
+}
+
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+    return 301 https://\$host\$request_uri;
+}
+
+server {
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    server_name ${CWM_DOMAIN};
+
+    ssl_certificate ${LE_DIR}/fullchain.pem;
+    ssl_certificate_key ${LE_DIR}/privkey.pem;
+
+    # keep in line with upload_max_filesize / post_max_size in 99-magento.ini
+    client_max_body_size 64M;
+    client_body_buffer_size 128k;
+
+    set \$MAGE_ROOT $appPath;
+    include snippets/magento.conf;
+}
+EOF
+ln -sf /etc/nginx/sites-available/magento /etc/nginx/sites-enabled/magento
+nginx -t
+waitOrStop 0 "nginx config test failed"
+
+# nginx was stopped by nginx-letsencrypt-cert (certbot standalone mode)
+systemctl enable nginx
+systemctl restart nginx
+waitOrStop 0 "Failed to restart nginx"
+
+echo "Verifying Magento through nginx" | log
+for i in $(seq 1 15); do
+    curl -kfsS -o /dev/null -H "Host: ${CWM_DOMAIN}" https://127.0.0.1/ 2>/dev/null && break
+    sleep 2
+done
+sitePage=$(curl -kfsS -H "Host: ${CWM_DOMAIN}" https://127.0.0.1/)
+waitOrStop 0 "The Magento site is not reachable through nginx on https"
+if ! grep -q 'text/x-magento-init' <<< "$sitePage"; then
+    echo "https://${CWM_DOMAIN}/ did not return a Magento page. Exiting." | log 1
+    exit 1
+fi
+adminPage=$(curl -kfsS -H "Host: ${CWM_DOMAIN}" "https://127.0.0.1${adminUri}/")
+waitOrStop 0 "The Magento Admin UI is not reachable through nginx on https"
+if ! grep -q 'name="login\[username\]"' <<< "$adminPage"; then
+    echo "https://${CWM_DOMAIN}${adminUri}/ did not return the Magento login page. Exiting." | log 1
+    exit 1
+fi
+
+echo "Adding descriptions" | log
+descriptionAppend "Magento version: ${magentoVersion}"
+descriptionAppend "Magento Web UI: https://${CWM_DOMAIN}/"
+descriptionAppend "Magento Admin Web UI: https://${CWM_DOMAIN}${adminUri}"
+descriptionAppend "Magento Email: ${adminEmail}"
+descriptionAppend "Magento Username: ${adminUser}"
+descriptionAppend "Magento Password: ${ADMINPASSWORD}"
+descriptionAppend "Magento root directory: ${appPath}"
+descriptionAppend "Magento database (MySQL): ${dbName}, user: ${dbUser}, password: ${ADMINPASSWORD}"
+descriptionAppend " "
+
+tagScript success
+
+exit 0
