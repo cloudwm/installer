@@ -32,13 +32,32 @@ sudo chown -R $USER:$USER ${appInstallDir}
 SERVER_PASSWORD=$(openssl rand -base64 32 | tr -d /= | cut -c1-16)
 echo "Server Password: $SERVER_PASSWORD" | log
 
+# Minetest Game. The image ships only "devtest" (an engine test game), so the
+# game the server runs (--gameid minetest) has to be put in place here.
+minetestGameVersion="5.8.0"
+echo "Downloading Minetest Game ${minetestGameVersion}" | log
+mkdir -p ${appInstallDir}/data/games/minetest_game
+curlDownload "https://github.com/luanti-org/minetest_game/archive/refs/tags/${minetestGameVersion}.tar.gz" /tmp/minetest_game.tar.gz
+tar -xzf /tmp/minetest_game.tar.gz --strip-components=1 -C ${appInstallDir}/data/games/minetest_game
+waitOrStop 0 "Failed to extract Minetest Game"
+rm -f /tmp/minetest_game.tar.gz
+
+# Server settings. luantiserver takes these from minetest.conf, not from the
+# command line. The image keeps this file if it already exists.
+# default_password: the password a new player has to enter on first join.
+mkdir -p ${appInstallDir}/data/main-config
+cat << EOF > ${appInstallDir}/data/main-config/minetest.conf
+enable_ipv6 = true
+server_name = ${CWM_DOMAIN:-luanti-server}
+max_users = 16
+default_password = ${SERVER_PASSWORD}
+default_game = minetest
+EOF
+
 # Write .env
 cat << EOF > ${appInstallDir}/.env
 LUANTI_PORT=30000
 LUANTI_RCON_PORT=30001
-LUANTI_SERVER_PASSWORD=${SERVER_PASSWORD}
-SERVER_NAME=${CWM_DOMAIN:-luanti-server}
-MAX_PLAYERS=16
 EOF
 
 # docker-compose.yml — pure game server using linuxserver/luanti
@@ -56,7 +75,7 @@ services:
       - PUID=1000
       - PGID=1000
       - TZ=Etc/UTC
-      - CLI_ARGS=--server --worldname default --gameid minetest --max-users ${MAX_PLAYERS} --password ${LUANTI_SERVER_PASSWORD}
+      - CLI_ARGS=--gameid minetest
     networks:
       - luanti-net
 
@@ -65,15 +84,55 @@ networks:
     driver: bridge
 EOF
 
+# Pull the image. lscr.io redirects to ghcr.io, which now and then answers a
+# pull with a rate-limit error ("error from registry: retry-after: ...,
+# allowed: 44000/minute"). Docker does not retry that by itself, so one bad
+# answer used to fail the whole install. Retry a few times, and keep Docker's
+# own error in the installer log.
+echo "Pulling Luanti image..." | log
+cd ${appInstallDir}
+pullAttempts=5
+pullExitCode=1
+for pullAttempt in $(seq 1 ${pullAttempts}); do
+    docker compose pull --quiet 2>&1 | log
+    pullExitCode=${PIPESTATUS[0]}
+    if [ ${pullExitCode} -eq 0 ]; then
+        break
+    fi
+    if [ ${pullAttempt} -lt ${pullAttempts} ]; then
+        echo "Image pull attempt ${pullAttempt}/${pullAttempts} failed; retrying in 15s" | log
+        sleep 15
+    fi
+done
+if [ ${pullExitCode} -ne 0 ]; then
+    echo "Failed to pull Luanti image after ${pullAttempts} attempts" | log 1
+    exit 1
+fi
+
 # Start server
 echo "Starting Luanti server..." | log
-cd ${appInstallDir}
-docker compose pull
-docker compose up -d
+docker compose up -d 2>&1 | log
 waitOrStop 0 "Failed to start Luanti server"
 
-echo "Waiting for world generation..." | log
-sleep 60
+# The container stays "Up" even when luantiserver itself exits at once (bad
+# argument, missing game): the image's supervisor just restarts it every
+# second. So check the server process: it has to keep the same PID for 10s.
+echo "Waiting for the Luanti server process..." | log
+serverPid=""
+for serverCheck in $(seq 1 12); do
+    firstPid=$(docker compose exec -T luanti pgrep -x luantiserver 2>/dev/null | head -n 1)
+    sleep 10
+    secondPid=$(docker compose exec -T luanti pgrep -x luantiserver 2>/dev/null | head -n 1)
+    if [ -n "${firstPid}" ] && [ "${firstPid}" = "${secondPid}" ]; then
+        serverPid=${firstPid}
+        break
+    fi
+done
+if [ -z "${serverPid}" ]; then
+    docker compose logs --no-log-prefix --tail 5 luanti 2>&1 | log
+    echo "Luanti server process does not stay up" | log 1
+    exit 1
+fi
 
 # Static landing page. Luanti has no HTTP UI of its own; this gives anyone who
 # hits the host in a browser the in-game connect string and password instead of
@@ -170,13 +229,14 @@ descriptionAppend "Connect in-game: ${CWM_DOMAIN}:30000"
 descriptionAppend "Web: https://${CWM_DOMAIN}/"
 descriptionAppend "Server Password: ${SERVER_PASSWORD}"
 descriptionAppend "Data: ${appInstallDir}/data"
+descriptionAppend "Settings: ${appInstallDir}/data/main-config/minetest.conf"
 descriptionAppend "Docker Compose: ${appInstallDir}/docker-compose.yml"
 descriptionAppend " "
 descriptionAppend "Commands:"
 descriptionAppend "  docker compose -f ${appInstallDir}/docker-compose.yml logs -f"
 descriptionAppend "  docker compose -f ${appInstallDir}/docker-compose.yml down"
 descriptionAppend "  docker compose -f ${appInstallDir}/docker-compose.yml up -d"
-descriptionAppend "  docker exec -it \$(docker ps -qf 'name=luanti') luanti --help  # In-container help"
+descriptionAppend "  docker exec -it \$(docker ps -qf 'name=luanti') luantiserver --help  # In-container help"
 descriptionAppend " "
 descriptionAppend "Tip: Edit CLI_ARGS in docker-compose.yml for mods/games (e.g., --gameid mineclone2)."
 descriptionAppend "   Place mods in ${appInstallDir}/data/mods/ and restart."
